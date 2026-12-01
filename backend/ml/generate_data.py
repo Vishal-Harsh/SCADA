@@ -2,12 +2,16 @@ import pandas as pd
 import numpy as np
 import datetime
 import os
+from pathlib import Path
 
-def generate_scada_data(num_days=7, filepath="backend/app/data/sensor_data.csv"):
+DEFAULT_DATA_FILE = Path(__file__).resolve().parents[1] / "app" / "data" / "sensor_data.csv"
+
+def generate_scada_data(num_days=7, filepath=DEFAULT_DATA_FILE):
     np.random.seed(42)
     
     # Ensure directory exists
-    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+    filepath = Path(filepath)
+    filepath.parent.mkdir(parents=True, exist_ok=True)
     
     machines = ["MC_01", "MC_02", "MC_03", "MC_04", "MC_05"]
     records = []

@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional
 
 class SensorReading(BaseModel):
@@ -40,3 +40,14 @@ class PredictResponse(BaseModel):
     failure_probability: float
     status: str  # "Healthy", "Warning", "Critical"
     recommendation: str
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=1, max_length=256)
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    username: str
+    role: str

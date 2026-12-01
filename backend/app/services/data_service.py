@@ -1,28 +1,250 @@
-import pandas as pd
-import numpy as np
 import os
+import re
+import sqlite3
+import threading
 import time
-from typing import List, Dict, Any, Tuple
-from app.models.schemas import SensorReading, DashboardStats, AlertLog
+import logging
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Dict, Any
+import numpy as np
+import pandas as pd
 
 # Dynamically calculate path to the data folder
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_FILE = os.path.join(BASE_DIR, "data", "sensor_data.csv")
+APP_DIR = Path(__file__).resolve().parents[1]
+DATA_FILE = Path(os.getenv("SCADA_DATA_FILE", APP_DIR / "data" / "sensor_data.csv"))
+DATABASE_FILE = Path(os.getenv("SCADA_DB_FILE", DATA_FILE.with_name("pump_monitor.sqlite3")))
+BACKUP_DIR = Path(os.getenv("SCADA_BACKUP_DIR", DATABASE_FILE.parent / "backups"))
+BACKUP_RETENTION_COUNT = max(1, int(os.getenv("SCADA_BACKUP_RETENTION_COUNT", "14")))
+SENSOR_COLUMNS = ["Time", "Machine", "Temperature", "Pressure", "Vibration", "Voltage", "Current", "Fault"]
+BACKUP_NAME_PATTERN = re.compile(r"^pump-monitor-\d{8}T\d{12}Z\.sqlite3$")
+logger = logging.getLogger("pump_monitor.storage")
 
 class SCADADataService:
-    def __init__(self, filepath: str = DATA_FILE):
-        self.filepath = filepath
+    def __init__(self, filepath: str | Path = DATA_FILE, db_path: str | Path = DATABASE_FILE):
+        self.filepath = Path(filepath)
+        self.db_path = Path(db_path)
         self._df = None
+        self._write_lock = threading.RLock()
         self._load_data()
+
+    def _create_table(self, connection: sqlite3.Connection):
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS sensor_readings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                Time TEXT NOT NULL,
+                Machine TEXT NOT NULL,
+                Temperature REAL NOT NULL,
+                Pressure REAL NOT NULL,
+                Vibration REAL NOT NULL,
+                Voltage REAL NOT NULL,
+                Current REAL NOT NULL,
+                Fault INTEGER NOT NULL
+            )
+        """)
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sensor_machine_time ON sensor_readings (Machine, Time)")
         
     def _load_data(self):
-        if os.path.exists(self.filepath):
-            self._df = pd.read_csv(self.filepath)
-            # Ensure proper typing
-            self._df['Time'] = self._df['Time'].astype(str)
-            self._df['Machine'] = self._df['Machine'].astype(str)
-        else:
-            self._df = None
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            stored_data = self._read_stored_data(seed_if_empty=True)
+        except sqlite3.Error:
+            logger.exception("database_read_failed; attempting recovery from local snapshots")
+            if not self._recover_from_local_snapshot():
+                raise RuntimeError(
+                    "The SQLite database is damaged and no valid local snapshot was found. "
+                    "Restore the pump_data volume from an off-site backup and restart."
+                )
+            stored_data = self._read_stored_data(seed_if_empty=False)
+        self._df = stored_data if not stored_data.empty else None
+
+    def _read_stored_data(self, seed_if_empty: bool) -> pd.DataFrame:
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            with connection:
+                self._create_table(connection)
+                row_count = connection.execute("SELECT COUNT(*) FROM sensor_readings").fetchone()[0]
+                if seed_if_empty and row_count == 0 and self.filepath.exists():
+                    seed_data = pd.read_csv(self.filepath)
+                    if not seed_data.empty:
+                        self._replace_rows(connection, seed_data)
+                return pd.read_sql_query(
+                    f"SELECT {', '.join(SENSOR_COLUMNS)} FROM sensor_readings ORDER BY id",
+                    connection,
+                )
+
+    def _recover_from_local_snapshot(self) -> bool:
+        for backup in self.list_backups():
+            snapshot = self.get_backup_path(backup["filename"])
+            if snapshot is None:
+                continue
+            temporary = self.db_path.with_name(f".{self.db_path.name}.recovery.tmp")
+            temporary.unlink(missing_ok=True)
+            try:
+                uri = f"file:{snapshot.resolve().as_posix()}?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as source:
+                    integrity = source.execute("PRAGMA quick_check").fetchone()
+                    columns = {row[1] for row in source.execute("PRAGMA table_info(sensor_readings)")}
+                    if not integrity or integrity[0] != "ok" or not (set(SENSOR_COLUMNS) | {"id"}).issubset(columns):
+                        continue
+                    with closing(sqlite3.connect(temporary)) as target:
+                        source.backup(target)
+                        target.commit()
+                        restored_integrity = target.execute("PRAGMA quick_check").fetchone()
+                        if not restored_integrity or restored_integrity[0] != "ok":
+                            continue
+                os.replace(temporary, self.db_path)
+                logger.warning("database_recovered_from_snapshot filename=%s", backup["filename"])
+                return True
+            except sqlite3.Error:
+                logger.exception("snapshot_recovery_failed filename=%s", backup["filename"])
+            finally:
+                temporary.unlink(missing_ok=True)
+        return False
+
+    def _replace_rows(self, connection: sqlite3.Connection, dataframe: pd.DataFrame):
+        clean_data = dataframe[SENSOR_COLUMNS].copy()
+        records = [
+            (str(row[0]), str(row[1]), *(float(value) for value in row[2:7]), int(row[7]))
+            for row in clean_data.itertuples(index=False, name=None)
+        ]
+        connection.execute("DELETE FROM sensor_readings")
+        connection.executemany(
+            """INSERT INTO sensor_readings
+            (Time, Machine, Temperature, Pressure, Vibration, Voltage, Current, Fault)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            records,
+        )
+
+    def replace_dataset(self, dataframe: pd.DataFrame):
+        """Replace all stored readings in one SQLite transaction."""
+        if dataframe.empty:
+            raise ValueError("The dataset must contain at least one reading.")
+        with self._write_lock:
+            previous_data = self._df.copy() if self._df is not None else None
+            replacement_data = dataframe[SENSOR_COLUMNS].copy()
+            self.create_backup()
+            self._persist_dataset(dataframe)
+            self._df = replacement_data
+            try:
+                self.create_backup()
+            except Exception:
+                logger.exception("post_write_backup_failed; reverting dataset replacement")
+                if previous_data is not None:
+                    try:
+                        self._persist_dataset(previous_data)
+                        self._df = previous_data
+                    except Exception as rollback_error:
+                        self._df = replacement_data
+                        logger.exception("dataset_rollback_failed")
+                        raise RuntimeError(
+                            "The post-change backup failed and automatic rollback failed. "
+                            "Restore from the latest available backup before continuing."
+                        ) from rollback_error
+                raise RuntimeError("A verified post-change backup could not be created; the previous dataset was restored.")
+
+    def _persist_dataset(self, dataframe: pd.DataFrame):
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            with connection:
+                self._create_table(connection)
+                self._replace_rows(connection, dataframe)
+
+    def create_backup(self) -> Dict[str, Any]:
+        """Create a consistent SQLite snapshot and retain the newest configured copies."""
+        with self._write_lock:
+            return self._create_backup()
+
+    def _create_backup(self) -> Dict[str, Any]:
+        if not self.db_path.exists():
+            self._load_data()
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        filename = f"pump-monitor-{timestamp}.sqlite3"
+        destination = BACKUP_DIR / filename
+        temporary = BACKUP_DIR / f".{filename}.tmp"
+        try:
+            with closing(sqlite3.connect(self.db_path)) as source:
+                with closing(sqlite3.connect(temporary)) as target:
+                    source.backup(target)
+                    target.commit()
+                    result = target.execute("PRAGMA quick_check").fetchone()
+                    if not result or result[0] != "ok":
+                        raise sqlite3.DatabaseError("Backup integrity check failed.")
+            os.replace(temporary, destination)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
+
+        backups = self.list_backups()
+        for old_backup in backups[BACKUP_RETENTION_COUNT:]:
+            (BACKUP_DIR / old_backup["filename"]).unlink(missing_ok=True)
+        return self.get_backup_metadata(destination)
+
+    def list_backups(self) -> List[Dict[str, Any]]:
+        if not BACKUP_DIR.exists():
+            return []
+        files = sorted(
+            (path for path in BACKUP_DIR.iterdir() if path.is_file() and BACKUP_NAME_PATTERN.fullmatch(path.name)),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+        return [self.get_backup_metadata(path) for path in files]
+
+    @staticmethod
+    def get_backup_metadata(path: Path) -> Dict[str, Any]:
+        return {
+            "filename": path.name,
+            "created_at": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+            "size_bytes": path.stat().st_size,
+        }
+
+    def get_backup_path(self, filename: str) -> Path | None:
+        if not BACKUP_NAME_PATTERN.fullmatch(filename):
+            return None
+        path = BACKUP_DIR / filename
+        return path if path.is_file() else None
+
+    def restore_from_backup(self, snapshot_path: Path) -> Dict[str, int]:
+        """Validate a SQLite snapshot, then restore its readings transactionally."""
+        required_columns = set(SENSOR_COLUMNS)
+        try:
+            uri = f"file:{snapshot_path.resolve().as_posix()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as connection:
+                integrity = connection.execute("PRAGMA quick_check").fetchone()
+                if not integrity or integrity[0] != "ok":
+                    raise ValueError("The backup failed its SQLite integrity check.")
+                columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(sensor_readings)").fetchall()
+                }
+                if not required_columns.issubset(columns):
+                    raise ValueError("The backup does not contain a compatible sensor_readings table.")
+                dataframe = pd.read_sql_query(
+                    f"SELECT {', '.join(SENSOR_COLUMNS)} FROM sensor_readings ORDER BY id",
+                    connection,
+                )
+        except (sqlite3.Error, OSError) as error:
+            raise ValueError("The uploaded file is not a readable Pump Monitor backup.") from error
+
+        if dataframe.empty:
+            raise ValueError("The backup contains no readings.")
+        dataframe["Time"] = pd.to_datetime(dataframe["Time"], errors="coerce")
+        numeric_columns = ["Temperature", "Pressure", "Vibration", "Voltage", "Current", "Fault"]
+        for column in numeric_columns:
+            dataframe[column] = pd.to_numeric(dataframe[column], errors="coerce")
+        if dataframe.isna().any().any() or not np.isfinite(dataframe[numeric_columns].to_numpy(dtype=float)).all():
+            raise ValueError("The backup contains invalid timestamps or sensor readings.")
+        if not dataframe["Fault"].isin([0, 1]).all():
+            raise ValueError("The backup contains invalid fault values.")
+        dataframe["Machine"] = dataframe["Machine"].astype(str).str.strip()
+        if (dataframe["Machine"] == "").any():
+            raise ValueError("The backup contains an empty machine name.")
+        dataframe["Time"] = dataframe["Time"].dt.strftime("%Y-%m-%d %H:%M:%S")
+        row_count = len(dataframe)
+        machine_count = int(dataframe["Machine"].nunique())
+        self.replace_dataset(dataframe)
+        return {"row_count": row_count, "machine_count": machine_count}
 
     @property
     def df(self) -> pd.DataFrame:
@@ -32,6 +254,23 @@ class SCADADataService:
 
     def reload(self):
         self._load_data()
+
+    def get_health(self) -> Dict[str, Any]:
+        df = self.df
+        try:
+            with closing(sqlite3.connect(self.db_path)) as connection:
+                database_integrity = connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            backup_storage_ready = BACKUP_DIR.is_dir() and os.access(BACKUP_DIR, os.W_OK)
+        except (sqlite3.Error, OSError):
+            database_integrity = False
+            backup_storage_ready = False
+        return {
+            "dataset_loaded": df is not None and not df.empty,
+            "row_count": int(len(df)) if df is not None else 0,
+            "machine_count": int(df["Machine"].nunique()) if df is not None and not df.empty else 0,
+            "database_integrity": database_integrity,
+            "backup_storage_ready": backup_storage_ready,
+        }
 
     def get_current_time_index(self) -> int:
         if self.df is None or len(self.df) == 0:

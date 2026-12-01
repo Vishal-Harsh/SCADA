@@ -5,8 +5,13 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, classification_report
 import pickle
 import os
+from pathlib import Path
 
-def train_model(data_path="backend/app/data/sensor_data.csv", model_path="backend/app/models/model.pkl"):
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_DATA_FILE = BACKEND_DIR / "app" / "data" / "sensor_data.csv"
+DEFAULT_MODEL_FILE = BACKEND_DIR / "app" / "models" / "model.pkl"
+
+def train_model(data_path=DEFAULT_DATA_FILE, model_path=DEFAULT_MODEL_FILE):
     print("Loading SCADA sensor data...")
     if not os.path.exists(data_path):
         raise FileNotFoundError(f"Dataset not found at {data_path}. Please run generate_data.py first.")
@@ -38,7 +43,8 @@ def train_model(data_path="backend/app/data/sensor_data.csv", model_path="backen
     print(classification_report(y_test, y_pred))
     
     # Save the model
-    os.makedirs(os.path.dirname(model_path), exist_ok=True)
+    model_path = Path(model_path)
+    model_path.parent.mkdir(parents=True, exist_ok=True)
     with open(model_path, "wb") as f:
         pickle.dump(clf, f)
         
