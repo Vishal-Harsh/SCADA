@@ -28,6 +28,12 @@ class AlertLog(BaseModel):
     threshold: float
     severity: str  # "WARNING", "CRITICAL"
     message: str
+    raised_at: Optional[str] = None
+    acknowledged_at: Optional[str] = None
+    acknowledged_by: Optional[str] = None
+    cleared_at: Optional[str] = None
+    status: str = "ACTIVE"
+    simulated: bool = False
 
 class PredictRequest(BaseModel):
     Temperature: float

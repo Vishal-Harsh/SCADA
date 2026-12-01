@@ -49,7 +49,6 @@ import {
 // Configuration
 const BACKEND_URL = (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 const POLLING_INTERVAL_MS = 5000;
-const MACHINES = ["MC_01", "MC_02", "MC_03", "MC_04", "MC_05"];
 
 type SensorReading = {
   Time: string;
@@ -71,6 +70,31 @@ type AlertLog = {
   threshold: number;
   severity: string;
   message: string;
+  raised_at?: string;
+  acknowledged_at?: string | null;
+  acknowledged_by?: string | null;
+  cleared_at?: string | null;
+  status?: "ACTIVE" | "ACKNOWLEDGED" | "CLEARED";
+  simulated?: boolean;
+};
+
+type EquipmentConfiguration = {
+  profiles: Record<string, {
+    label: string;
+    description: string;
+    metrics: string[];
+    rules: Array<{ metric: string; operator: string; threshold?: number; low?: number; high?: number; severity: string }>;
+  }>;
+  machines: Array<{ id: string; name: string; profile: string }>;
+};
+
+type TelemetryStatus = {
+  status: "online" | "stale" | "unknown";
+  last_received_at: string | null;
+  seconds_since_reading: number | null;
+  stale_after_seconds: number;
+  simulation_paused: boolean;
+  mode: string;
 };
 
 type MachineStats = {
@@ -188,6 +212,9 @@ export default function SCADADashboard() {
   const [historicalData, setHistoricalData] = useState<SensorReading[]>([]);
   const [analytics, setAnalytics] = useState<DashboardAnalytics | null>(null);
   const [alerts, setAlerts] = useState<AlertLog[]>([]);
+  const [equipmentConfig, setEquipmentConfig] = useState<EquipmentConfiguration | null>(null);
+  const [telemetryStatus, setTelemetryStatus] = useState<TelemetryStatus | null>(null);
+  const [isAlarmActionBusy, setIsAlarmActionBusy] = useState(false);
   const [isBackendConnected, setIsBackendConnected] = useState<boolean>(true);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [selectedMachine, setSelectedMachine] = useState<string>("MC_01");
@@ -297,6 +324,14 @@ export default function SCADADashboard() {
       const alertData = await alertRes.json();
       setAlerts(alertData as AlertLog[]);
 
+      const configRes = await apiFetch("/api/equipment/configuration");
+      if (!configRes.ok) throw new Error("Failed to load equipment profiles");
+      setEquipmentConfig(await configRes.json() as EquipmentConfiguration);
+
+      const telemetryRes = await apiFetch("/api/telemetry/status");
+      if (!telemetryRes.ok) throw new Error("Failed to load telemetry status");
+      setTelemetryStatus(await telemetryRes.json() as TelemetryStatus);
+
       setIsBackendConnected(true);
       setSecondsSinceUpdate(0);
     } catch (error) {
@@ -306,6 +341,24 @@ export default function SCADADashboard() {
       setIsLoading(false);
     }
   }, [authToken, apiFetch]);
+
+  const runAlarmAction = async (path: string, body?: Record<string, unknown>) => {
+    setIsAlarmActionBusy(true);
+    try {
+      const response = await apiFetch(path, {
+        method: "POST",
+        headers: body ? { "Content-Type": "application/json" } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "The alarm action failed.");
+      await fetchData();
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "The action could not be completed.");
+    } finally {
+      setIsAlarmActionBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!authReady || !authToken) return;
@@ -484,7 +537,15 @@ export default function SCADADashboard() {
 
   const activeMachineData = getActiveMachineReading();
   const machineStats = getSelectedMachineStats();
-  const selectedMachineLabel = formatMachineName(selectedMachine);
+  const selectedMachineConfig = equipmentConfig?.machines.find((machine) => machine.id === selectedMachine);
+  const selectedProfile = selectedMachineConfig ? equipmentConfig?.profiles[selectedMachineConfig.profile] : undefined;
+  const selectedMachineLabel = selectedMachineConfig?.name || formatMachineName(selectedMachine);
+  const machineLabel = (machineId: string) => equipmentConfig?.machines.find((machine) => machine.id === machineId)?.name || formatMachineName(machineId);
+  const activeMachineCountLabel = equipmentConfig?.machines.length ?? currentReadings.length;
+  const configuredProfileLabels = equipmentConfig ? [...new Set(equipmentConfig.machines.map((machine) => equipmentConfig.profiles[machine.profile]?.label).filter(Boolean))].join(" and ") : "configured";
+  const profileLimit = (metric: string, severity: string, fallback: number) =>
+    selectedProfile?.rules.find((rule) => rule.metric === metric && rule.severity === severity && rule.threshold !== undefined)?.threshold ?? fallback;
+  const profileRange = (metric: string) => selectedProfile?.rules.find((rule) => rule.metric === metric && rule.operator === "outside");
 
   if (!authReady) {
     return <main className="min-h-screen bg-background" aria-label="Loading sign-in" />;
@@ -499,7 +560,7 @@ export default function SCADADashboard() {
               <Cpu className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-[11px] font-bold text-muted-foreground uppercase tracking-[0.16em]">Pump Monitoring</p>
+              <p className="text-[11px] font-bold text-muted-foreground uppercase tracking-[0.16em]">Machine Monitoring</p>
               <h1 className="text-xl font-semibold">Sign in to continue</h1>
             </div>
           </div>
@@ -553,12 +614,12 @@ export default function SCADADashboard() {
             </div>
             <div>
               <div className="flex items-center gap-2 text-[11px] font-bold text-muted-foreground uppercase tracking-[0.16em] leading-none">
-                <span>Pump Monitoring</span>
+                <span>Machine Monitoring</span>
                 <span>/</span>
                 <span className="text-primary">{selectedMachineLabel}</span>
               </div>
               <h1 className="text-xl md:text-2xl font-semibold tracking-tight text-foreground mt-1.5">
-                Pump Operations
+                Fleet Operations
               </h1>
             </div>
           </div>
@@ -589,8 +650,28 @@ export default function SCADADashboard() {
                 accept=".sqlite3,.db,application/vnd.sqlite3"
                 className="hidden"
                 onChange={handleRestoreBackup}
-                aria-label="Choose a Pump Monitor backup to restore"
+                aria-label="Choose an equipment monitor backup to restore"
               />
+              {authRole === "admin" && telemetryStatus?.mode === "simulation" && (
+                <button
+                  type="button"
+                  onClick={() => void runAlarmAction(telemetryStatus.simulation_paused ? "/api/telemetry/simulation/resume" : "/api/telemetry/simulation/pause")}
+                  disabled={isAlarmActionBusy}
+                  className="flex items-center gap-2 rounded-lg border-2 border-border bg-card px-3 py-2 text-sm font-semibold text-foreground hover:bg-secondary disabled:opacity-50"
+                >
+                  {telemetryStatus.simulation_paused ? "Resume feed" : "Pause feed"}
+                </button>
+              )}
+              {authRole === "admin" && telemetryStatus?.mode === "simulation" && (
+                <button
+                  type="button"
+                  onClick={() => void runAlarmAction("/api/demo/alarms")}
+                  disabled={isAlarmActionBusy}
+                  className="flex items-center gap-2 rounded-lg border-2 border-primary/40 bg-accent/40 px-3 py-2 text-sm font-semibold text-primary hover:bg-accent disabled:opacity-50"
+                >
+                  Simulate alarm
+                </button>
+              )}
               <details className="relative" hidden={authRole !== "admin"}>
                 <summary className="list-none flex items-center gap-2 px-3 py-2 rounded-lg border-2 border-border bg-card hover:bg-secondary text-foreground transition-all text-sm font-semibold cursor-pointer">
                   Data recovery
@@ -670,17 +751,17 @@ export default function SCADADashboard() {
             })}
           </div>
 
-          {/* Pump selector */}
+          {/* Fleet selector */}
           <div className="flex items-center gap-3 py-2">
-            <span className="text-xs font-bold text-muted-foreground uppercase tracking-[0.12em]">Pump</span>
+            <span className="text-xs font-bold text-muted-foreground uppercase tracking-[0.12em]">Machine</span>
             <Select value={selectedMachine} onValueChange={(value) => value && setSelectedMachine(value)}>
               <SelectTrigger aria-label="Select machine" className="h-11 min-w-40 border-2 border-border bg-background px-3.5 text-sm font-semibold shadow-[0_2px_0_rgba(27,37,24,0.05)] focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/25">
                 <SelectValue>{selectedMachineLabel}</SelectValue>
               </SelectTrigger>
               <SelectContent align="end" className="border-2 border-border shadow-xl">
-                {MACHINES.map((machine) => (
-                  <SelectItem key={machine} value={machine} className="min-h-10 text-sm font-medium">
-                    {formatMachineName(machine)}
+                {(equipmentConfig?.machines || currentReadings.map((reading) => ({ id: reading.Machine, name: formatMachineName(reading.Machine), profile: "unknown" }))).map((machine) => (
+                  <SelectItem key={machine.id} value={machine.id} className="min-h-10 text-sm font-medium">
+                    {machine.name}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -703,6 +784,16 @@ export default function SCADADashboard() {
             </Alert>
           )}
 
+          {isBackendConnected && telemetryStatus?.status === "stale" && (
+            <Alert className="rounded-xl border-2 border-amber-400 bg-amber-50 text-amber-950 shadow-none dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+              <WifiOff className="h-4 w-4 text-amber-600" />
+              <AlertTitle className="font-bold">Telemetry has stopped arriving</AlertTitle>
+              <AlertDescription className="mt-1 text-sm leading-relaxed">
+                Showing the last received readings from {telemetryStatus.seconds_since_reading ?? "—"} seconds ago. The dashboard has not received a new sample within the {telemetryStatus.stale_after_seconds}-second limit.
+              </AlertDescription>
+            </Alert>
+          )}
+
           {isLoading && isBackendConnected ? (
             <div className="flex-1 flex flex-col items-center justify-center gap-3 py-32">
               <RefreshCw className="h-8 w-8 text-primary animate-spin" />
@@ -721,16 +812,16 @@ export default function SCADADashboard() {
                     <div className="pointer-events-none absolute -right-2 -top-16 -z-10 editorial-display text-[13rem] leading-none text-white/[0.055]" aria-hidden="true">01</div>
                     <div>
                       <div className="mb-2 flex flex-wrap items-center gap-2">
-                        <p className="editorial-kicker text-[10px] font-semibold uppercase text-primary-foreground/70">System 01 <span className="mx-1.5">·</span> Pump monitoring</p>
+                        <p className="editorial-kicker text-[10px] font-semibold uppercase text-primary-foreground/70">Fleet view <span className="mx-1.5">·</span> Equipment monitoring</p>
                         <span className="rounded-full border border-primary-foreground/25 bg-primary-foreground/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.1em] text-primary-foreground/80">Simulated data</span>
                       </div>
-                      <h2 className="editorial-display text-2xl leading-tight md:text-3xl">Pump overview</h2>
-                      <p className="mt-1 text-sm text-primary-foreground/75">Five machines · select a pump to inspect its readings.</p>
+                      <h2 className="editorial-display text-2xl leading-tight md:text-3xl">Fleet overview</h2>
+                      <p className="mt-1 text-sm text-primary-foreground/75">{activeMachineCountLabel} configured machines · select any machine to inspect its profile readings.</p>
                     </div>
                     <div className="flex items-center gap-5 border-t border-primary-foreground/25 pt-4 md:border-l md:border-t-0 md:pl-6 md:pt-0">
                       <div>
                         <span className="editorial-kicker text-[9px] font-semibold uppercase text-primary-foreground/65">Reporting</span>
-                        <p className="mt-1 font-mono text-xl font-semibold">{String(activeMachineCount).padStart(2, "0")}<span className="text-primary-foreground/55"> / 05</span></p>
+                        <p className="mt-1 font-mono text-xl font-semibold">{String(activeMachineCount).padStart(2, "0")}<span className="text-primary-foreground/55"> / {String(activeMachineCountLabel).padStart(2, "0")}</span></p>
                       </div>
                       <span className="h-9 w-px bg-primary-foreground/25" />
                       <div>
@@ -746,8 +837,8 @@ export default function SCADADashboard() {
                   {/* Telemetry Section Title */}
                   <div className="flex flex-wrap items-end justify-between gap-3 px-1">
                     <div>
-                      <p className="editorial-kicker text-[10px] font-semibold uppercase text-muted-foreground">Selected machine</p>
-                      <h2 className="editorial-display mt-1 text-2xl md:text-3xl">{selectedMachineLabel}<span className="ml-2 text-base font-medium tracking-normal text-muted-foreground">Live readings</span></h2>
+                      <p className="editorial-kicker text-[10px] font-semibold uppercase text-muted-foreground">{selectedProfile?.label || "Selected machine"} profile</p>
+                      <h2 className="editorial-display mt-1 text-2xl md:text-3xl">{selectedMachineLabel}<span className="ml-2 text-base font-medium tracking-normal text-muted-foreground">{selectedProfile?.description || "Live readings"}</span></h2>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="rounded-lg border border-border bg-card px-3 py-2 text-xs font-medium text-muted-foreground">
@@ -771,26 +862,26 @@ export default function SCADADashboard() {
                       min={30}
                       max={120}
                       unit="°C"
-                      warnThreshold={70}
-                      critThreshold={80}
+                      warnThreshold={profileLimit("Temperature", "WARNING", 70)}
+                      critThreshold={profileLimit("Temperature", "CRITICAL", 80)}
                     />
-                    <TelemetryCard
+                    {selectedProfile?.metrics.includes("Pressure") && <TelemetryCard
                       label="Pressure"
                       value={activeMachineData.Pressure}
                       min={10}
                       max={80}
                       unit="PSI"
-                      warnThreshold={48}
-                      critThreshold={55}
-                    />
+                      warnThreshold={profileLimit("Pressure", "WARNING", 48)}
+                      critThreshold={profileLimit("Pressure", "CRITICAL", 55)}
+                    />}
                     <TelemetryCard
                       label="Vibration"
                       value={activeMachineData.Vibration}
                       min={0.5}
                       max={10.0}
                       unit="mm/s"
-                      warnThreshold={4.0}
-                      critThreshold={5.0}
+                      warnThreshold={profileLimit("Vibration", "WARNING", 5)}
+                      critThreshold={profileLimit("Vibration", "CRITICAL", 8)}
                     />
                   </div>
 
@@ -802,8 +893,8 @@ export default function SCADADashboard() {
                       </span>
                     </summary>
                     <div className="grid grid-cols-1 gap-3 border-t border-border p-3 sm:grid-cols-2">
-                      <TelemetryCard label="Voltage" value={activeMachineData.Voltage} min={170} max={260} unit="V" warnThreshold={(v) => v < 195 || v > 245} />
-                      <TelemetryCard label="Current" value={activeMachineData.Current} min={2} max={30} unit="A" warnThreshold={17} critThreshold={20} />
+                      <TelemetryCard label="Voltage" value={activeMachineData.Voltage} min={170} max={260} unit="V" warnThreshold={(v) => { const range = profileRange("Voltage"); return range ? v < (range.low ?? 0) || v > (range.high ?? Number.MAX_VALUE) : v < 195 || v > 245; }} />
+                      <TelemetryCard label="Current" value={activeMachineData.Current} min={2} max={30} unit="A" warnThreshold={profileLimit("Current", "WARNING", 17)} critThreshold={profileLimit("Current", "CRITICAL", 20)} />
                     </div>
                   </details>
 
@@ -817,7 +908,7 @@ export default function SCADADashboard() {
                             <AlertTriangle className="h-4.5 w-4.5 text-amber-600" />
                             Recent alarms
                           </h3>
-                          <p className="mt-1 text-xs text-muted-foreground">Latest {Math.min(alerts.length, 3)} recorded events</p>
+                          <p className="mt-1 text-xs text-muted-foreground">Active alarms and cleared event history</p>
                         </div>
                         <Badge className="rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold text-foreground shadow-none">
                           {alerts.length} in log
@@ -826,23 +917,32 @@ export default function SCADADashboard() {
 
                       <div className="mt-4 space-y-2.5">
                         {alerts.length > 0 ? (
-                          alerts.slice(0, 3).map((alert) => {
+                          alerts.slice(0, 8).map((alert) => {
                             const isCritical = alert.severity === "CRITICAL";
+                            const status = alert.status || "ACTIVE";
                             return (
-                              <div key={alert.id} className={`grid grid-cols-[auto_1fr_auto] items-center gap-3 rounded-xl border px-3 py-2.5 ${isCritical ? "border-red-300/80 bg-red-50/75 dark:border-red-900 dark:bg-red-950/20" : "border-amber-300/80 bg-amber-50/75 dark:border-amber-900 dark:bg-amber-950/20"}`}>
+                              <div key={alert.id} className={`grid grid-cols-[auto_1fr_auto] items-center gap-3 rounded-xl border px-3 py-2.5 ${status === "CLEARED" ? "border-border bg-secondary/40" : isCritical ? "border-red-300/80 bg-red-50/75 dark:border-red-900 dark:bg-red-950/20" : "border-amber-300/80 bg-amber-50/75 dark:border-amber-900 dark:bg-amber-950/20"}`}>
                                 <span className={`h-2.5 w-2.5 rounded-full ${isCritical ? "bg-red-500" : "bg-amber-500"}`} />
                                 <div className="min-w-0">
-                                  <p className="truncate text-sm font-semibold text-foreground">{formatMachineName(alert.machine)} <span className="text-muted-foreground">·</span> {alert.parameter}</p>
-                                  <p className="mt-0.5 text-xs text-muted-foreground">{alert.value.toFixed(1)} <span className="mx-1">/</span> limit {alert.threshold.toFixed(1)}</p>
+                                  <p className="truncate text-sm font-semibold text-foreground">{machineLabel(alert.machine)} <span className="text-muted-foreground">·</span> {alert.parameter}</p>
+                                  <p className="mt-0.5 text-xs text-muted-foreground">{alert.value.toFixed(1)} <span className="mx-1">/</span> limit {alert.threshold.toFixed(1)} · {status}{alert.acknowledged_by ? ` by ${alert.acknowledged_by}` : ""}</p>
                                 </div>
-                                <span className="font-mono text-[11px] text-muted-foreground">{alert.time.split(" ")[1] || alert.time}</span>
+                                <div className="flex items-center gap-2">
+                                  <span className="hidden font-mono text-[11px] text-muted-foreground sm:block">{new Date(alert.raised_at || alert.time).toLocaleTimeString()}</span>
+                                  {status === "ACTIVE" && (
+                                    <button type="button" disabled={isAlarmActionBusy} onClick={() => void runAlarmAction(`/api/alerts/${alert.id}/acknowledge`)} className="rounded-md border border-border bg-card px-2 py-1 text-xs font-semibold text-foreground hover:bg-secondary disabled:opacity-50">Acknowledge</button>
+                                  )}
+                                  {alert.simulated && status !== "CLEARED" && authRole === "admin" && (
+                                    <button type="button" disabled={isAlarmActionBusy} onClick={() => void runAlarmAction(`/api/demo/alarms/${alert.id}/clear`)} className="rounded-md border border-primary/40 bg-card px-2 py-1 text-xs font-semibold text-primary hover:bg-accent disabled:opacity-50">Clear test</button>
+                                  )}
+                                </div>
                               </div>
                             );
                           })
                         ) : (
                           <div className="flex items-center gap-3 rounded-xl border border-primary/20 bg-accent/30 px-4 py-3 text-sm font-medium text-primary">
                             <CheckCircle2 className="h-5 w-5 shrink-0" />
-                            All pumps are within their operating limits.
+                            All configured machines are within their profile rules.
                           </div>
                         )}
                       </div>
@@ -855,20 +955,22 @@ export default function SCADADashboard() {
                             <Cpu className="h-4.5 w-4.5 text-primary" />
                             Machine status
                           </h3>
-                          <p className="mt-1 text-xs text-muted-foreground">Choose a machine to view its readings</p>
+                        <p className="mt-1 text-xs text-muted-foreground">{equipmentConfig?.machines.length || currentReadings.length} machines · {configuredProfileLabels} profiles</p>
                         </div>
                         <span className="rounded-full border border-border bg-background px-3 py-1 font-mono text-xs font-semibold text-muted-foreground">{currentReadings.length} machines</span>
                       </div>
 
                       <div className="pump-wall-grid">
                         {currentReadings.map((mach) => {
-                          const isAlerting = mach.Fault === 1 || mach.Temperature > 80.0 || mach.Vibration > 5.0 || mach.Pressure > 55.0 || mach.Voltage < 195.0 || mach.Voltage > 245.0 || mach.Current > 20.0;
+                          const isAlerting = alerts.some((alarm) => alarm.machine === mach.Machine && alarm.status !== "CLEARED") || mach.Fault === 1;
+                          const machineConfig = equipmentConfig?.machines.find((machine) => machine.id === mach.Machine);
+                          const machineProfile = machineConfig ? equipmentConfig?.profiles[machineConfig.profile] : undefined;
                           return (
                             <button
                               type="button"
                               key={mach.Machine}
                               aria-pressed={selectedMachine === mach.Machine}
-                              aria-label={`${formatMachineName(mach.Machine)}, ${isAlerting ? "attention needed" : "steady"}, temperature ${mach.Temperature.toFixed(1)} degrees Celsius, vibration ${mach.Vibration.toFixed(1)} millimeters per second`}
+                              aria-label={`${machineLabel(mach.Machine)}, ${isAlerting ? "attention needed" : "steady"}, temperature ${mach.Temperature.toFixed(1)} degrees Celsius, vibration ${mach.Vibration.toFixed(1)} millimeters per second`}
                               onClick={() => setSelectedMachine(mach.Machine)}
                               className={`pump-console ${selectedMachine === mach.Machine ? "pump-console-selected" : ""}`}
                             >
@@ -882,7 +984,7 @@ export default function SCADADashboard() {
                                 </div>
                               </div>
                               <div className="pump-console-label">
-                                <span className="pump-console-name text-foreground">{formatMachineName(mach.Machine)}</span>
+                                <span className="pump-console-name text-foreground">{machineLabel(mach.Machine)} <span className="text-xs font-normal text-muted-foreground">{machineProfile?.label}</span></span>
                                 <span className={`pump-console-status ${isAlerting ? "pump-console-status-alert" : ""}`}>
                                   <span className="h-2 w-2 rounded-full" />
                                   {isAlerting ? "Attention" : "Steady"}
@@ -925,7 +1027,7 @@ export default function SCADADashboard() {
                     </div>
 
                     {/* Pressure Stats Card */}
-                    <div className="bg-card border-2 border-border rounded-md p-6 space-y-3 shadow-[4px_4px_0_rgba(29,33,25,0.08)]">
+                    {selectedProfile?.metrics.includes("Pressure") && <div className="bg-card border-2 border-border rounded-md p-6 space-y-3 shadow-[4px_4px_0_rgba(29,33,25,0.08)]">
                       <span className="text-xs text-muted-foreground font-bold uppercase tracking-[0.12em] block">
                         Pressure average · {selectedMachineLabel}
                       </span>
@@ -939,9 +1041,9 @@ export default function SCADADashboard() {
                         </div>
                       </div>
                       <p className="text-xs text-muted-foreground font-medium">
-                        Optimal bounds: 30.0 - 45.0 PSI range
+                        Limits are defined by the selected machine profile.
                       </p>
-                    </div>
+                    </div>}
 
                     {/* Vibration Stats Card */}
                     <div className="bg-card border-2 border-border rounded-md p-6 space-y-3 shadow-[4px_4px_0_rgba(29,33,25,0.08)]">
@@ -958,7 +1060,7 @@ export default function SCADADashboard() {
                         </div>
                       </div>
                       <p className="text-xs text-muted-foreground font-medium">
-                        Vibration warning threshold level: 5.0 mm/s
+                        Warning limit: {profileLimit("Vibration", "WARNING", 5)} mm/s for this profile.
                       </p>
                     </div>
                     
@@ -1004,8 +1106,8 @@ export default function SCADADashboard() {
                           </div>
                         </div>
 
-                        {/* Pressure chart */}
-                        <div className="space-y-2">
+                        {/* Pump-profile pressure chart */}
+                        {selectedProfile?.metrics.includes("Pressure") && <div className="space-y-2">
                           <h4 className="text-xs font-bold text-muted-foreground px-1 uppercase tracking-[0.12em]">
                             Pressure Variance (PSI)
                           </h4>
@@ -1026,7 +1128,7 @@ export default function SCADADashboard() {
                               </AreaChart>
                             </ResponsiveContainer>
                           </div>
-                        </div>
+                        </div>}
 
                       </div>
 
@@ -1059,10 +1161,10 @@ export default function SCADADashboard() {
                       <div className="lg:col-span-2 bg-card border-2 border-border rounded-md p-6 md:p-7 space-y-5 shadow-[4px_4px_0_rgba(29,33,25,0.08)]">
                         <div>
                           <h3 className="editorial-display text-2xl text-foreground">
-                            Pump fleet metrics
+                            Fleet metrics
                           </h3>
                           <p className="text-sm text-muted-foreground mt-1">
-                            Summary across the five simulated pumps
+                            Summary across configured machines
                           </p>
                         </div>
                         <div className="overflow-x-auto">
@@ -1082,7 +1184,7 @@ export default function SCADADashboard() {
                                 const stats = analytics.machine_averages[mach];
                                 return (
                                   <TableRow key={mach} className="border-b border-border hover:bg-secondary/40 transition-colors">
-                                    <TableCell className="font-bold text-foreground py-3 px-4">{formatMachineName(mach)}</TableCell>
+                                    <TableCell className="font-bold text-foreground py-3 px-4">{machineLabel(mach)}</TableCell>
                                     <TableCell className="font-mono text-muted-foreground py-2.5 px-4">{stats.avg_temp.toFixed(1)}°C</TableCell>
                                     <TableCell className="font-mono text-muted-foreground py-2.5 px-4">{stats.max_temp.toFixed(1)}°C</TableCell>
                                     <TableCell className="font-mono text-muted-foreground py-2.5 px-4">{stats.avg_vibration.toFixed(2)}</TableCell>
@@ -1109,7 +1211,7 @@ export default function SCADADashboard() {
                         <div className="h-60 pt-2">
                           <ResponsiveContainer width="100%" height="100%">
                             <BarChart data={Object.keys(analytics.machine_averages).map((mach) => ({
-                              name: formatMachineName(mach),
+                              name: machineLabel(mach),
                               power: analytics.machine_averages[mach].avg_power_kw
                             }))}>
                               <CartesianGrid strokeDasharray="3 3" stroke={theme === "dark" ? "#222d20" : "#e4ebe1"} vertical={false} />
@@ -1140,7 +1242,7 @@ export default function SCADADashboard() {
                         Prediction inputs
                       </h3>
                       <p className="text-sm text-muted-foreground mt-1">
-                        Adjust readings for an illustrative pump-condition estimate
+                        Adjust readings for an illustrative equipment-condition estimate
                       </p>
                     </div>
 
@@ -1283,7 +1385,7 @@ export default function SCADADashboard() {
                     <div className="border-b-2 border-border pb-4">
                       <h3 className="editorial-display text-2xl text-foreground flex items-center gap-2">
                         <BrainCircuit className="h-4.5 w-4.5 text-primary" />
-                        Pump condition estimate
+                        {selectedProfile?.label || "Machine"} condition estimate
                       </h3>
                       <p className="text-sm text-muted-foreground mt-1">
                         A model trained on generated data; not validated for real equipment

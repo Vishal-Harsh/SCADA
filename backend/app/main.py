@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 from app.controllers import sensor_controller
 from app import security
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 import logging
 import os
 import time
@@ -15,9 +16,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pump_monitor.http")
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    sensor_controller.start_ml_model_load()
+    yield
+
+
 app = FastAPI(
-    title="Pump Condition Monitor API",
-    description="Pump telemetry simulation, condition trends, threshold alerts, and advisory predictions.",
+    lifespan=lifespan,
+    title="Equipment Condition Monitor API",
+    description="Configuration-driven equipment telemetry, condition trends, threshold alarms, and advisory predictions.",
     version="1.2.0"
 )
 
@@ -105,7 +113,7 @@ data_service = sensor_controller.data_service
 def read_root():
     return {
         "status": "Online",
-        "description": "Pump condition monitoring API using simulated telemetry unless connected to an approved external data source.",
+        "description": "Equipment monitoring API using simulated telemetry unless connected to an approved read-only data source.",
         "endpoints": {
             "docs": "/docs",
             "current_telemetry": "/api/sensors/current",
@@ -119,22 +127,25 @@ def read_root():
 @app.get("/health")
 def health_check():
     dataset = data_service.get_health()
-    model_ready = sensor_controller.get_ml_model() is not None
+    model_state = sensor_controller.get_ml_status()
     authentication_configured = security.authentication_is_configured()
     ready = (
         dataset["dataset_loaded"]
         and dataset["database_integrity"]
         and dataset["backup_storage_ready"]
-        and model_ready
         and authentication_configured
     )
-    return {
-        "status": "ok" if ready else "degraded",
-        "mode": os.getenv("TELEMETRY_MODE", "simulation"),
-        "dataset": dataset,
-        "model_ready": model_ready,
-        "authentication_configured": authentication_configured,
-    }
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={
+            "status": "ok" if ready else "degraded",
+            "mode": os.getenv("TELEMETRY_MODE", "simulation"),
+            "dataset": dataset,
+            "model_ready": model_state == "ready",
+            "model_state": model_state,
+            "authentication_configured": authentication_configured,
+        },
+    )
 
 if __name__ == "__main__":
     import uvicorn

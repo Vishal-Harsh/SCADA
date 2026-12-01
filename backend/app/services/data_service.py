@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Dict, Any
 import numpy as np
 import pandas as pd
+from app.equipment import get_equipment_configuration
 
 # Dynamically calculate path to the data folder
 APP_DIR = Path(__file__).resolve().parents[1]
@@ -27,6 +28,9 @@ class SCADADataService:
         self.db_path = Path(db_path)
         self._df = None
         self._write_lock = threading.RLock()
+        self.feed_paused = False
+        self.last_data_received_at: datetime | None = None
+        self._last_current_readings: List[Dict[str, Any]] = []
         self._load_data()
 
     def _create_table(self, connection: sqlite3.Connection):
@@ -44,6 +48,29 @@ class SCADADataService:
             )
         """)
         connection.execute("CREATE INDEX IF NOT EXISTS idx_sensor_machine_time ON sensor_readings (Machine, Time)")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS alarm_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                machine TEXT NOT NULL,
+                parameter TEXT NOT NULL,
+                value REAL NOT NULL,
+                threshold REAL NOT NULL,
+                severity TEXT NOT NULL,
+                message TEXT NOT NULL,
+                raised_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                acknowledged_at TEXT,
+                acknowledged_by TEXT,
+                cleared_at TEXT,
+                simulated INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_alarm_events_history ON alarm_events (raised_at DESC)")
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_alarm_events_active
+            ON alarm_events (machine, parameter) WHERE cleared_at IS NULL
+        """)
+        connection.execute("CREATE TABLE IF NOT EXISTS app_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         
     def _load_data(self):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -69,6 +96,21 @@ class SCADADataService:
                     seed_data = pd.read_csv(self.filepath)
                     if not seed_data.empty:
                         self._replace_rows(connection, seed_data)
+                if os.getenv("TELEMETRY_MODE", "simulation") == "simulation":
+                    migration = connection.execute(
+                        "SELECT value FROM app_metadata WHERE key='fleet_profiles_v1'"
+                    ).fetchone()
+                    if migration is None and self.filepath.exists():
+                        configuration = get_equipment_configuration()
+                        configured_ids = {machine["id"] for machine in configuration["machines"]}
+                        stored_ids = {row[0] for row in connection.execute("SELECT DISTINCT Machine FROM sensor_readings")}
+                        missing_ids = configured_ids - stored_ids
+                        if missing_ids:
+                            sample_data = pd.read_csv(self.filepath)
+                            additional_rows = sample_data[sample_data["Machine"].isin(missing_ids)]
+                            if not additional_rows.empty:
+                                self._append_rows(connection, additional_rows)
+                        connection.execute("INSERT INTO app_metadata (key, value) VALUES ('fleet_profiles_v1', 'complete')")
                 return pd.read_sql_query(
                     f"SELECT {', '.join(SENSOR_COLUMNS)} FROM sensor_readings ORDER BY id",
                     connection,
@@ -114,6 +156,18 @@ class SCADADataService:
             """INSERT INTO sensor_readings
             (Time, Machine, Temperature, Pressure, Vibration, Voltage, Current, Fault)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            records,
+        )
+
+    @staticmethod
+    def _append_rows(connection: sqlite3.Connection, dataframe: pd.DataFrame):
+        clean_data = dataframe[SENSOR_COLUMNS].copy()
+        records = [
+            (str(row[0]), str(row[1]), *(float(value) for value in row[2:7]), int(row[7]))
+            for row in clean_data.itertuples(index=False, name=None)
+        ]
+        connection.executemany(
+            "INSERT INTO sensor_readings (Time, Machine, Temperature, Pressure, Vibration, Voltage, Current, Fault) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             records,
         )
 
@@ -280,6 +334,8 @@ class SCADADataService:
         return int(time.time() / 5) % len(time_indices)
 
     def get_current_readings(self) -> List[Dict[str, Any]]:
+        if self.feed_paused:
+            return self._last_current_readings
         df = self.df
         if df is None or len(df) == 0:
             return []
@@ -289,7 +345,9 @@ class SCADADataService:
         target_time = time_indices[idx]
         
         current_df = df[df['Time'] == target_time]
-        return current_df.to_dict(orient="records")
+        self._last_current_readings = current_df.to_dict(orient="records")
+        self.last_data_received_at = datetime.now(timezone.utc)
+        return self._last_current_readings
 
     def get_historical_readings(self, limit: int = 50) -> List[Dict[str, Any]]:
         df = self.df
@@ -359,87 +417,157 @@ class SCADADataService:
         }
 
     def get_alerts(self) -> List[Dict[str, Any]]:
-        df = self.df
-        if df is None or len(df) == 0:
-            return []
-            
-        # Get historical data up to current time
-        time_indices = df['Time'].unique()
-        idx = self.get_current_time_index()
-        # Scan the last 30 intervals for alerts to keep the dashboard responsive
-        start_idx = max(0, idx - 30)
-        target_times = time_indices[start_idx:idx + 1]
-        sub_df = df[df['Time'].isin(target_times)]
-        
-        alerts = []
-        alert_id = 1
-        
-        # Rules:
-        # 1. Temperature > 80.0 °C (Critical)
-        # 2. Vibration > 5.0 mm/s (Warning) or > 8.0 mm/s (Critical)
-        # 3. Voltage < 195.0 V or > 245.0 V (Warning)
-        # 4. Current > 20.0 A (Critical)
-        
-        for _, row in sub_df.iterrows():
-            # Check temp
-            if row['Temperature'] > 80.0:
-                alerts.append({
-                    "id": alert_id,
-                    "time": row['Time'],
-                    "machine": row['Machine'],
-                    "parameter": "Temperature",
-                    "value": float(row['Temperature']),
-                    "threshold": 80.0,
-                    "severity": "CRITICAL",
-                    "message": f"High Temperature Alert: {row['Temperature']}°C exceeds threshold of 80°C"
-                })
-                alert_id += 1
-                
-            # Check vibration
-            if row['Vibration'] > 5.0:
-                severity = "CRITICAL" if row['Vibration'] > 8.0 else "WARNING"
-                alerts.append({
-                    "id": alert_id,
-                    "time": row['Time'],
-                    "machine": row['Machine'],
-                    "parameter": "Vibration",
-                    "value": float(row['Vibration']),
-                    "threshold": 5.0,
-                    "severity": severity,
-                    "message": f"High Vibration alert: {row['Vibration']}mm/s exceeds warning limit"
-                })
-                alert_id += 1
-                
-            # Check voltage
-            if row['Voltage'] < 195.0 or row['Voltage'] > 245.0:
-                val = float(row['Voltage'])
-                msg = f"Low Voltage alert: {val}V below 195V" if val < 195.0 else f"High Voltage alert: {val}V above 245V"
-                alerts.append({
-                    "id": alert_id,
-                    "time": row['Time'],
-                    "machine": row['Machine'],
-                    "parameter": "Voltage",
-                    "value": val,
-                    "threshold": 195.0 if val < 195.0 else 245.0,
-                    "severity": "WARNING",
-                    "message": msg
-                })
-                alert_id += 1
-                
-            # Check current
-            if row['Current'] > 20.0:
-                alerts.append({
-                    "id": alert_id,
-                    "time": row['Time'],
-                    "machine": row['Machine'],
-                    "parameter": "Current",
-                    "value": float(row['Current']),
-                    "threshold": 20.0,
-                    "severity": "CRITICAL",
-                    "message": f"Overcurrent detected: {row['Current']}A exceeds limit of 20A"
-                })
-                alert_id += 1
-                
-        # Return alerts ordered by time descending (latest first)
-        alerts.reverse()
-        return alerts
+        self.sync_alarm_events(self._last_current_readings)
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.row_factory = sqlite3.Row
+            events = [dict(row) for row in connection.execute(
+                "SELECT * FROM alarm_events ORDER BY id DESC LIMIT 100"
+            ).fetchall()]
+        for event in events:
+            event["time"] = event["raised_at"]
+            event["status"] = "CLEARED" if event["cleared_at"] else "ACKNOWLEDGED" if event["acknowledged_at"] else "ACTIVE"
+            event["simulated"] = bool(event["simulated"])
+        return events
+
+    def acknowledge_alarm(self, alarm_id: int, username: str) -> bool:
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.row_factory = sqlite3.Row
+            with connection:
+                updated = connection.execute(
+                    "UPDATE alarm_events SET acknowledged_at=?, acknowledged_by=?, updated_at=? WHERE id=? AND cleared_at IS NULL AND acknowledged_at IS NULL",
+                    (now, username, now, alarm_id),
+                ).rowcount
+        return bool(updated)
+
+    @staticmethod
+    def _rule_matches(value: float, rule: Dict[str, Any]) -> bool:
+        if rule["operator"] == "gt":
+            return value > float(rule["threshold"])
+        if rule["operator"] == "lt":
+            return value < float(rule["threshold"])
+        if rule["operator"] == "eq":
+            return value == float(rule["threshold"])
+        if rule["operator"] == "outside":
+            return value < float(rule["low"]) or value > float(rule["high"])
+        return False
+
+    def sync_alarm_events(self, readings: List[Dict[str, Any]] | None = None):
+        if self.feed_paused:
+            self._sync_stale_alarm()
+            return
+        readings = readings if readings is not None else self._last_current_readings
+        configuration = get_equipment_configuration()
+        profiles = configuration["profiles"]
+        assignments = {item["id"]: item["profile"] for item in configuration["machines"]}
+        active: dict[tuple[str, str], Dict[str, Any]] = {}
+        for row in readings:
+            profile = profiles.get(assignments.get(row["Machine"], ""), {})
+            for rule in profile.get("rules", []):
+                metric = rule["metric"]
+                if metric not in row or not self._rule_matches(float(row[metric]), rule):
+                    continue
+                threshold = rule.get("threshold")
+                if rule["operator"] == "outside":
+                    threshold = rule["low"] if float(row[metric]) < float(rule["low"]) else rule["high"]
+                key = (row["Machine"], metric)
+                active[key] = {
+                    "value": float(row[metric]), "threshold": float(threshold),
+                    "severity": rule["severity"], "message": rule["message"],
+                }
+
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.row_factory = sqlite3.Row
+            with connection:
+                current_rows = connection.execute(
+                    "SELECT id, machine, parameter, simulated FROM alarm_events WHERE cleared_at IS NULL"
+                ).fetchall()
+                current = {(item["machine"], item["parameter"]): item["id"] for item in current_rows}
+                simulated_keys = {(item["machine"], item["parameter"]) for item in current_rows if item["simulated"]}
+                for key, condition in active.items():
+                    if key in current:
+                        connection.execute(
+                            "UPDATE alarm_events SET value=?, threshold=?, severity=?, message=?, updated_at=? WHERE id=?",
+                            (condition["value"], condition["threshold"], condition["severity"], condition["message"], now, current[key]),
+                        )
+                    else:
+                        connection.execute(
+                            "INSERT INTO alarm_events (machine, parameter, value, threshold, severity, message, raised_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (key[0], key[1], condition["value"], condition["threshold"], condition["severity"], condition["message"], now, now),
+                        )
+                present_machines = {row["Machine"] for row in readings}
+                for key, alarm_id in current.items():
+                    if key not in active and key not in simulated_keys and (key[0] in present_machines or key[0] == "Fleet"):
+                        connection.execute(
+                            "UPDATE alarm_events SET cleared_at=?, updated_at=? WHERE id=? AND cleared_at IS NULL",
+                            (now, now, alarm_id),
+                        )
+        self._sync_stale_alarm()
+
+    def _sync_stale_alarm(self):
+        status = self.get_telemetry_status()
+        key = ("Fleet", "Telemetry")
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            with connection:
+                active = connection.execute(
+                    "SELECT id FROM alarm_events WHERE machine=? AND parameter=? AND cleared_at IS NULL",
+                    key,
+                ).fetchone()
+                if status["status"] == "stale" and not active:
+                    connection.execute(
+                        "INSERT INTO alarm_events (machine, parameter, value, threshold, severity, message, raised_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("Fleet", "Telemetry", status["seconds_since_reading"], status["stale_after_seconds"], "WARNING", "Telemetry has stopped arriving. Readings shown are the last received values.", now, now),
+                    )
+                elif status["status"] == "online" and active:
+                    connection.execute(
+                        "UPDATE alarm_events SET cleared_at=?, updated_at=? WHERE id=?",
+                        (now, now, active[0]),
+                    )
+
+    def get_telemetry_status(self) -> Dict[str, Any]:
+        stale_after = 15
+        received = self.last_data_received_at
+        age = max(0, int((datetime.now(timezone.utc) - received).total_seconds())) if received else None
+        status = "unknown" if age is None else "stale" if age >= stale_after else "online"
+        return {
+            "status": status,
+            "last_received_at": received.isoformat() if received else None,
+            "seconds_since_reading": age,
+            "stale_after_seconds": stale_after,
+            "simulation_paused": self.feed_paused,
+            "mode": os.getenv("TELEMETRY_MODE", "simulation"),
+        }
+
+    def set_feed_paused(self, paused: bool):
+        self.feed_paused = paused
+
+    def create_demo_alarm(self, machine: str = "MC_03") -> int:
+        if machine not in {item["id"] for item in get_equipment_configuration()["machines"]}:
+            raise ValueError("Choose a configured machine for the demo alarm.")
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            with connection:
+                active = connection.execute(
+                    "SELECT id FROM alarm_events WHERE machine=? AND parameter='Demo alarm' AND cleared_at IS NULL",
+                    (machine,),
+                ).fetchone()
+                if active:
+                    return int(active[0])
+                cursor = connection.execute(
+                    "INSERT INTO alarm_events (machine, parameter, value, threshold, severity, message, raised_at, updated_at, simulated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                    (machine, "Demo alarm", 86.0, 80.0, "CRITICAL", "Simulated high-temperature alarm for operator workflow demonstration.", now, now),
+                )
+                return int(cursor.lastrowid)
+
+    def clear_demo_alarm(self, alarm_id: int):
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            with connection:
+                updated = connection.execute(
+                    "UPDATE alarm_events SET cleared_at=?, updated_at=? WHERE id=? AND simulated=1 AND cleared_at IS NULL",
+                    (now, now, alarm_id),
+                ).rowcount
+        if not updated:
+            raise ValueError("No active demo alarm was found for that event.")

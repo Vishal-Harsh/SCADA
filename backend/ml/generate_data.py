@@ -13,7 +13,7 @@ def generate_scada_data(num_days=7, filepath=DEFAULT_DATA_FILE):
     filepath = Path(filepath)
     filepath.parent.mkdir(parents=True, exist_ok=True)
     
-    machines = ["MC_01", "MC_02", "MC_03", "MC_04", "MC_05"]
+    machines = ["MC_01", "MC_02", "MC_03", "MC_04", "MC_05", "MT_01"]
     records = []
     
     # Let's generate data at 5-minute intervals
@@ -27,7 +27,9 @@ def generate_scada_data(num_days=7, filepath=DEFAULT_DATA_FILE):
         for machine in machines:
             # Baseline features
             temp = np.random.normal(60, 5)        # normal temp around 60C
-            press = np.random.normal(40, 4)       # normal pressure around 40 psi
+            # Pressure is not part of the motor profile and is stored as zero
+            # in this legacy fixed-column simulation format. The profile hides it.
+            press = np.random.normal(40, 4) if machine.startswith("MC_") else 0.0
             vib = np.random.normal(2.5, 0.5)      # normal vibration around 2.5 mm/s
             volt = np.random.normal(220, 5)       # normal voltage around 220V
             curr = np.random.normal(12, 1.5)      # normal current around 12A
@@ -36,10 +38,11 @@ def generate_scada_data(num_days=7, filepath=DEFAULT_DATA_FILE):
             
             # Introduce random anomaly behaviors (simulating faults)
             # 1. Overheating / high vibration (Mechanical fault)
-            if np.random.random() < 0.02:  # 2% chance of a fault state
+            if np.random.random() < (0.02 if machine.startswith("MC_") else 0.015):
                 temp += np.random.uniform(20, 35)   # temp spikes to 80-95C
                 vib += np.random.uniform(3.5, 8.0)  # vibration spikes to 6-10 mm/s
-                press += np.random.uniform(10, 25)  # pressure rises
+                if machine.startswith("MC_"):
+                    press += np.random.uniform(10, 25)  # pressure rises
                 curr += np.random.uniform(5, 15)    # current rises
                 fault = 1
                 

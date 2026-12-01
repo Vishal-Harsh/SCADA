@@ -9,9 +9,11 @@ import pandas as pd
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 from app.models import schemas
 from app import security
 from app.services.data_service import SCADADataService
+from app.equipment import get_equipment_configuration
 
 router = APIRouter()
 data_service = SCADADataService()
@@ -27,17 +29,36 @@ ML_MODEL = None
 APP_DIR = Path(__file__).resolve().parents[1]
 MODEL_PATH = Path(os.getenv("SCADA_MODEL_FILE", APP_DIR / "models" / "model.pkl"))
 
+_model_status = "not_started"
+
+
+def _load_ml_model():
+    global ML_MODEL, _model_status
+    try:
+        if not MODEL_PATH.is_file():
+            _model_status = "missing"
+            logger.warning("advisory_model_missing")
+            return
+        with MODEL_PATH.open("rb") as model_file:
+            ML_MODEL = pickle.load(model_file)
+        _model_status = "ready"
+    except Exception:
+        _model_status = "failed"
+        logger.exception("advisory_model_load_failed")
+
+
+def start_ml_model_load():
+    global _model_status
+    if _model_status == "not_started":
+        _model_status = "loading"
+        Thread(target=_load_ml_model, name="scada-advisory-model", daemon=True).start()
+
+
+def get_ml_status():
+    return _model_status
+
+
 def get_ml_model():
-    global ML_MODEL
-    if ML_MODEL is None:
-        if os.path.exists(MODEL_PATH):
-            try:
-                with open(MODEL_PATH, "rb") as f:
-                    ML_MODEL = pickle.load(f)
-            except Exception as e:
-                print(f"Error loading model: {e}")
-        else:
-            print(f"ML Model file not found at {MODEL_PATH}")
     return ML_MODEL
 
 @router.get("/sensors/current", response_model=List[schemas.SensorReading])
@@ -63,11 +84,63 @@ def get_dashboard_analytics(_user: dict = Depends(security.current_user)):
 def get_active_alerts(_user: dict = Depends(security.current_user)):
     return data_service.get_alerts()
 
+@router.post("/alerts/{alarm_id}/acknowledge")
+def acknowledge_alert(alarm_id: int, user: dict = Depends(security.current_user)):
+    if not data_service.acknowledge_alarm(alarm_id, user["username"]):
+        raise HTTPException(status_code=409, detail="This alarm is already acknowledged or cleared.")
+    return {"message": "Alarm acknowledged.", "alarm_id": alarm_id, "acknowledged_by": user["username"]}
+
+@router.get("/equipment/configuration")
+def equipment_configuration(_user: dict = Depends(security.current_user)):
+    return get_equipment_configuration()
+
+@router.get("/telemetry/status")
+def telemetry_status(_user: dict = Depends(security.current_user)):
+    status = data_service.get_telemetry_status()
+    data_service.sync_alarm_events(data_service._last_current_readings)
+    return status
+
+@router.post("/telemetry/simulation/pause")
+def pause_simulated_telemetry(_user: dict = Depends(security.admin_user)):
+    if os.getenv("TELEMETRY_MODE", "simulation") != "simulation":
+        raise HTTPException(status_code=409, detail="Feed controls are only available in simulation mode.")
+    data_service.set_feed_paused(True)
+    return {"message": "Simulated telemetry paused.", **data_service.get_telemetry_status()}
+
+@router.post("/telemetry/simulation/resume")
+def resume_simulated_telemetry(_user: dict = Depends(security.admin_user)):
+    if os.getenv("TELEMETRY_MODE", "simulation") != "simulation":
+        raise HTTPException(status_code=409, detail="Feed controls are only available in simulation mode.")
+    data_service.set_feed_paused(False)
+    readings = data_service.get_current_readings()
+    return {"message": "Simulated telemetry resumed.", **data_service.get_telemetry_status(), "machines_reporting": len(readings)}
+
+@router.post("/demo/alarms")
+def trigger_demo_alarm(_user: dict = Depends(security.admin_user)):
+    if os.getenv("TELEMETRY_MODE", "simulation") != "simulation":
+        raise HTTPException(status_code=409, detail="Demo alarms are only available in simulation mode.")
+    return {"message": "A test alarm was added to event history.", "alarm_id": data_service.create_demo_alarm()}
+
+@router.post("/demo/alarms/{alarm_id}/clear")
+def clear_demo_alarm(alarm_id: int, _user: dict = Depends(security.admin_user)):
+    if os.getenv("TELEMETRY_MODE", "simulation") != "simulation":
+        raise HTTPException(status_code=409, detail="Demo alarms are only available in simulation mode.")
+    try:
+        data_service.clear_demo_alarm(alarm_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return {"message": "The simulated condition was cleared. The event remains in history."}
+
 @router.post("/predict", response_model=schemas.PredictResponse)
 def predict_failure(request: schemas.PredictRequest, _user: dict = Depends(security.current_user)):
     model = get_ml_model()
     if model is None:
-        raise HTTPException(status_code=503, detail="ML Model not trained or loaded. Please train model first.")
+        detail = (
+            "The advisory model is still loading. Try again shortly."
+            if get_ml_status() == "loading"
+            else "The advisory model is unavailable."
+        )
+        raise HTTPException(status_code=503, detail=detail)
         
     # Input data array for prediction
     features = np.array([[

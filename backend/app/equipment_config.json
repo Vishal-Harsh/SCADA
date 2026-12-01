@@ -1,0 +1,44 @@
+{
+  "profiles": {
+    "pump": {
+      "label": "Pump",
+      "description": "Motor-driven pump",
+      "metrics": ["Temperature", "Pressure", "Vibration", "Voltage", "Current"],
+      "rules": [
+        {"metric": "Temperature", "operator": "gt", "threshold": 70, "severity": "WARNING", "unit": "°C", "message": "Temperature is above the configured warning limit."},
+        {"metric": "Temperature", "operator": "gt", "threshold": 80, "severity": "CRITICAL", "unit": "°C", "message": "Temperature is above the configured limit."},
+        {"metric": "Pressure", "operator": "gt", "threshold": 48, "severity": "WARNING", "unit": "PSI", "message": "Pressure is above the configured warning limit."},
+        {"metric": "Pressure", "operator": "gt", "threshold": 55, "severity": "CRITICAL", "unit": "PSI", "message": "Pressure is above the configured limit."},
+        {"metric": "Vibration", "operator": "gt", "threshold": 5, "severity": "WARNING", "unit": "mm/s", "message": "Vibration is above the configured warning limit."},
+        {"metric": "Vibration", "operator": "gt", "threshold": 8, "severity": "CRITICAL", "unit": "mm/s", "message": "Vibration is above the configured critical limit."},
+        {"metric": "Voltage", "operator": "outside", "low": 195, "high": 245, "severity": "WARNING", "unit": "V", "message": "Voltage is outside the configured range."},
+        {"metric": "Current", "operator": "gt", "threshold": 17, "severity": "WARNING", "unit": "A", "message": "Current is above the configured warning limit."},
+        {"metric": "Current", "operator": "gt", "threshold": 20, "severity": "CRITICAL", "unit": "A", "message": "Current is above the configured limit."},
+        {"metric": "Fault", "operator": "eq", "threshold": 1, "severity": "CRITICAL", "unit": "", "message": "The equipment sample is marked as a fault."}
+      ]
+    },
+    "motor": {
+      "label": "Motor",
+      "description": "Electric drive motor",
+      "metrics": ["Temperature", "Vibration", "Voltage", "Current"],
+      "rules": [
+        {"metric": "Temperature", "operator": "gt", "threshold": 75, "severity": "WARNING", "unit": "°C", "message": "Motor temperature is above the configured warning limit."},
+        {"metric": "Temperature", "operator": "gt", "threshold": 85, "severity": "CRITICAL", "unit": "°C", "message": "Motor temperature is above the configured limit."},
+        {"metric": "Vibration", "operator": "gt", "threshold": 4.5, "severity": "WARNING", "unit": "mm/s", "message": "Motor vibration is above the configured warning limit."},
+        {"metric": "Vibration", "operator": "gt", "threshold": 7, "severity": "CRITICAL", "unit": "mm/s", "message": "Motor vibration is above the configured critical limit."},
+        {"metric": "Voltage", "operator": "outside", "low": 195, "high": 245, "severity": "WARNING", "unit": "V", "message": "Motor voltage is outside the configured range."},
+        {"metric": "Current", "operator": "gt", "threshold": 15, "severity": "WARNING", "unit": "A", "message": "Motor current is above the configured warning limit."},
+        {"metric": "Current", "operator": "gt", "threshold": 18, "severity": "CRITICAL", "unit": "A", "message": "Motor current is above the configured limit."},
+        {"metric": "Fault", "operator": "eq", "threshold": 1, "severity": "CRITICAL", "unit": "", "message": "The motor sample is marked as a fault."}
+      ]
+    }
+  },
+  "machines": [
+    {"id": "MC_01", "name": "MC 1", "profile": "pump"},
+    {"id": "MC_02", "name": "MC 2", "profile": "pump"},
+    {"id": "MC_03", "name": "MC 3", "profile": "pump"},
+    {"id": "MC_04", "name": "MC 4", "profile": "pump"},
+    {"id": "MC_05", "name": "MC 5", "profile": "pump"},
+    {"id": "MT_01", "name": "Motor 1", "profile": "motor"}
+  ]
+}
