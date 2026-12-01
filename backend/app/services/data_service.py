@@ -111,6 +111,27 @@ class SCADADataService:
                             if not additional_rows.empty:
                                 self._append_rows(connection, additional_rows)
                         connection.execute("INSERT INTO app_metadata (key, value) VALUES ('fleet_profiles_v1', 'complete')")
+                    timeline_migration = connection.execute(
+                        "SELECT value FROM app_metadata WHERE key='fleet_timeline_v2'"
+                    ).fetchone()
+                    if timeline_migration is None and self.filepath.exists():
+                        configuration = get_equipment_configuration()
+                        configured_ids = {machine["id"] for machine in configuration["machines"]}
+                        sample_data = pd.read_csv(self.filepath)
+                        sample_data = sample_data[sample_data["Machine"].isin(configured_ids)]
+                        stored_pairs = {
+                            (str(row[0]), str(row[1]))
+                            for row in connection.execute("SELECT Time, Machine FROM sensor_readings")
+                        }
+                        missing_rows = sample_data[
+                            [
+                                (str(timestamp), str(machine)) not in stored_pairs
+                                for timestamp, machine in sample_data[["Time", "Machine"]].itertuples(index=False, name=None)
+                            ]
+                        ]
+                        if not missing_rows.empty:
+                            self._append_rows(connection, missing_rows)
+                        connection.execute("INSERT INTO app_metadata (key, value) VALUES ('fleet_timeline_v2', 'complete')")
                 return pd.read_sql_query(
                     f"SELECT {', '.join(SENSOR_COLUMNS)} FROM sensor_readings ORDER BY id",
                     connection,
@@ -329,9 +350,15 @@ class SCADADataService:
     def get_current_time_index(self) -> int:
         if self.df is None or len(self.df) == 0:
             return 0
-        time_indices = self.df['Time'].unique()
+        time_indices = self._get_feed_time_indices()
         # Advance index every 5 seconds
         return int(time.time() / 5) % len(time_indices)
+
+    def _get_feed_time_indices(self):
+        dataframe = self.df
+        time_counts = dataframe.groupby("Time")["Machine"].nunique()
+        shared_times = time_counts[time_counts == dataframe["Machine"].nunique()].index.to_numpy()
+        return shared_times if len(shared_times) else dataframe["Time"].unique()
 
     def get_current_readings(self) -> List[Dict[str, Any]]:
         if self.feed_paused:
@@ -340,7 +367,7 @@ class SCADADataService:
         if df is None or len(df) == 0:
             return []
         
-        time_indices = df['Time'].unique()
+        time_indices = self._get_feed_time_indices()
         idx = self.get_current_time_index()
         target_time = time_indices[idx]
         
@@ -354,7 +381,7 @@ class SCADADataService:
         if df is None or len(df) == 0:
             return []
         
-        time_indices = df['Time'].unique()
+        time_indices = self._get_feed_time_indices()
         idx = self.get_current_time_index()
         
         # Select the last N time indices up to the current index
@@ -377,7 +404,7 @@ class SCADADataService:
             }
         
         # Work with data up to current time index to simulate "what is known so far"
-        time_indices = df['Time'].unique()
+        time_indices = self._get_feed_time_indices()
         idx = self.get_current_time_index()
         known_times = time_indices[:idx + 1]
         sub_df = df[df['Time'].isin(known_times)].copy()
