@@ -87,7 +87,9 @@ class SmokeCheck:
             paused_fleet = self.request("/api/fleet", admin)
             if any(asset["freshness"] != "reporting" for asset in paused_fleet["machines"] if asset["data_source"] == "simulator" and asset["id"] != "MC_03"):
                 raise RuntimeError("Pausing one simulator affected another machine's readings.")
-            telemetry = next(event for event in paused_fleet["alarms"] if event["machine_id"] == "MC_03" and event["metric"] == "Telemetry" and event["status"] != "CLEARED")
+            # Freshness is calculated at request time; the independent worker
+            # persists its alarm on the next tick. Wait for that durable event.
+            telemetry = self.wait(lambda fleet: next((event for event in fleet["alarms"] if event["machine_id"] == "MC_03" and event["metric"] == "Telemetry" and event["status"] != "CLEARED"), None), admin)
             change()
             self.wait(lambda fleet: next((event for event in fleet["alarms"] if event["id"] == telemetry["id"] and event["status"] == "CLEARED"), None), admin)
             self.checks.append("Per-machine stale detection and recovery")
