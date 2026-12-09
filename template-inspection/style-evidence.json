@@ -1,0 +1,173 @@
+{
+  "input": "C:\\Users\\visha\\Downloads\\OOAD_report.docx",
+  "fonts_by_char_count": {
+    "Times New Roman": 5427,
+    "Arial": 1922,
+    "Courier New": 136,
+    "Calibri": 112
+  },
+  "direct_run_formatting_runs": 1034,
+  "direct_paragraph_formatting_paragraphs": 917,
+  "heading_like_paragraphs_not_heading_style": [
+    {
+      "para_index": 5,
+      "text": "Department of Data Science ",
+      "style": "Normal"
+    },
+    {
+      "para_index": 7,
+      "text": "OBJECT ORIENTED ANALYSIS AND DESIGN USING UML",
+      "style": "Normal"
+    },
+    {
+      "para_index": 8,
+      "text": "CERTIFICATE ",
+      "style": "Normal"
+    },
+    {
+      "para_index": 25,
+      "text": "DECLARATION",
+      "style": "Normal"
+    },
+    {
+      "para_index": 41,
+      "text": "ACKNOWLEDGEMENT",
+      "style": "Normal"
+    },
+    {
+      "para_index": 53,
+      "text": "ABSTRACT",
+      "style": "Normal"
+    },
+    {
+      "para_index": 59,
+      "text": "Table of contents",
+      "style": "Normal"
+    },
+    {
+      "para_index": 63,
+      "text": "LIST OF FIGURES",
+      "style": "Normal"
+    },
+    {
+      "para_index": 65,
+      "text": "LIST OF TABLES",
+      "style": "Normal"
+    },
+    {
+      "para_index": 68,
+      "text": "INTRODCUTION",
+      "style": "List Paragraph"
+    },
+    {
+      "para_index": 70,
+      "text": "Introduction to the Project",
+      "style": "List Paragraph"
+    },
+    {
+      "para_index": 73,
+      "text": "Project Modules",
+      "style": "List Paragraph"
+    },
+    {
+      "para_index": 78,
+      "text": "Problem Statement",
+      "style": "List Paragraph"
+    },
+    {
+      "para_index": 83,
+      "text": "Objectives of the Project",
+      "style": "List Paragraph"
+    },
+    {
+      "para_index": 88,
+      "text": "Scope of the Project",
+      "style": "List Paragraph"
+    },
+    {
+      "para_index": 94,
+      "text": "REQUIREMENT ANALYSIS",
+      "style": "List Paragraph"
+    },
+    {
+      "para_index": 96,
+      "text": "2.1    Functional Requirements",
+      "style": "Normal"
+    },
+    {
+      "para_index": 102,
+      "text": "2.2      Non-Functional Requirements",
+      "style": "Normal"
+    },
+    {
+      "para_index": 106,
+      "text": "2.3      Actors and Their Roles",
+      "style": "Normal"
+    },
+    {
+      "para_index": 111,
+      "text": "2.4     Use Case Identification",
+      "style": "Normal"
+    }
+  ],
+  "examples": {
+    "direct_paragraph_formatting": [
+      {
+        "para_index": 1,
+        "text": " ",
+        "style": "Normal"
+      },
+      {
+        "para_index": 2,
+        "text": "",
+        "style": "Normal"
+      },
+      {
+        "para_index": 3,
+        "text": "School of Computing",
+        "style": "Normal"
+      },
+      {
+        "para_index": 4,
+        "text": " ",
+        "style": "Normal"
+      },
+      {
+        "para_index": 5,
+        "text": "Department of Data Science ",
+        "style": "Normal"
+      }
+    ],
+    "direct_run_formatting": [
+      {
+        "para_index": 1,
+        "run_text": " ",
+        "style": "Normal"
+      },
+      {
+        "para_index": 3,
+        "run_text": "School of ",
+        "style": "Normal"
+      },
+      {
+        "para_index": 3,
+        "run_text": "C",
+        "style": "Normal"
+      },
+      {
+        "para_index": 3,
+        "run_text": "omputing",
+        "style": "Normal"
+      },
+      {
+        "para_index": 4,
+        "run_text": " ",
+        "style": "Normal"
+      }
+    ]
+  },
+  "notes": [
+    "Direct formatting is not always wrong, but it often causes inconsistent output when templates change.",
+    "Heading-like paragraphs not using Heading styles can break TOC and accessibility."
+  ]
+}
