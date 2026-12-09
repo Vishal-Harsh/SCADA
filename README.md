@@ -1,134 +1,146 @@
-# Equipment Condition Monitor
+# Equipment Operations
 
-A deployable demonstration app for monitoring a small equipment fleet. It helps a maintenance user review readings, spot profile-based threshold violations, compare recent trends, acknowledge alarms, and explore an illustrative condition score.
+A configurable monitoring application for a **fictional cooling-water circulation plant**. MC 1–MC 5 represent centrifugal water pumps with electric drives; Motor 1 represents an auxiliary drive motor. No manufacturer or equipment model is implied. All default readings are generated; all limits are examples requiring site validation.
 
-> **Data mode: simulation.** The app currently starts from generated readings stored in SQLite. It does not connect to physical equipment or a PLC, and its sample limits and model scores are not validated for operational decisions. Treat alarms and predictions as demonstrations only; follow equipment manufacturers' limits and site procedures.
+## Start locally without Docker
 
-## What it does
-
-- Shows a configurable fleet view with five pump profiles (`MC_01`–`MC_05`) and one motor profile (`MT_01`).
-- Reads equipment types, visible metrics, and alarm rules from `backend/app/equipment_config.json`; adding another configured asset does not require a new dashboard page.
-- Plots recent temperature, pressure, and vibration history.
-- Raises profile-based alarms, supports operator acknowledgement, records condition clearing, and keeps the event history in SQLite.
-- In simulation mode, administrators can pause/resume the feed to demonstrate stale-data warnings and create/clear a clearly labeled test alarm.
-- Offers a model sandbox trained on generated values, clearly labeled as illustrative.
-- Allows CSV upload and simulation reset through the API.
-- Provides admin and read-only viewer sign-in, request logs, an API traffic limit, and a health endpoint.
-- Keeps readings in SQLite across restarts in the Compose deployment and creates recoverable snapshots before replacing them.
-
-The five generated pump IDs `MC_01`–`MC_05` are presented in the UI as MC 1–MC 5. `MT_01` is presented as Motor 1. Existing machine IDs remain unchanged.
-
-### Machine profiles and alarm workflow
-
-Edit `backend/app/equipment_config.json` to add a machine ID, assign an equipment profile, list the metrics that apply, and define that profile's warning/critical rules. The current motor record is synthetic and exists to demonstrate the shared fleet UI; its zero pressure field is a placeholder required by the legacy CSV format and is hidden by the motor profile. Do not treat these example rules as approved limits.
-
-The alarm list shows active, acknowledged, and cleared events. Any signed-in operator can acknowledge an active alarm; admin users can use **Simulate alarm** and **Clear test** to walk through the workflow. In simulation mode, **Pause feed** freezes the last received sample; after 15 seconds the UI marks telemetry stale and records a fleet telemetry alarm. **Resume feed** restores the heartbeat. These controls demonstrate the UI and event flow only; they do not connect to or control a real machine.
-
-The existing role split remains: administrators manage sample data and simulation controls, while viewers inspect the fleet and acknowledge alarms. An optional assistant can be added later to explain recorded events and draft shift handovers for human review; it is not part of this milestone.
-
-## Run with Docker Compose
-
-1. Install Docker Desktop with Compose support.
-2. Copy `.env.example` to `.env` in the project root.
-3. In `.env`, replace the example secret and passwords. Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`. Choose passwords with at least 12 characters. Keep `.env` private and out of source control. The admin account can reset simulated data; the optional viewer account can view readings and run predictions.
-4. From the project root, run:
-
-   ```powershell
-   docker compose up --build
-   ```
-
-5. Open `http://localhost:3000` and sign in with the configured account. The API is available at `http://localhost:8000`; its health status is at `/health` and interactive API documentation is at `/docs`.
-
-Compose keeps the SQLite database and its automatic snapshots in a named `pump_data` volume. The first start imports the sample CSV into the database. CSV uploads replace stored readings; reset regenerates the simulation data. A verified snapshot is made before and after each replacement. If the post-change snapshot fails, the app attempts to revert the change and reports failure. The newest 14 snapshots are retained by default (`SCADA_BACKUP_RETENTION_COUNT`).
-
-### Backup and recovery
-
-- In the dashboard, an admin can select **Backup** to create and download a consistent SQLite snapshot. Keep a copy outside this machine or Compose volume; a backup stored only beside the database will not survive disk or volume loss.
-- Select **Restore** and choose a previously downloaded Pump Monitor `.sqlite3` or `.db` snapshot. The server checks the SQLite integrity, schema, and reading values before replacing the current dataset. It snapshots the current dataset first, so an incorrect restore can be reversed from the automatic snapshots.
-- Automatic snapshots protect against accidental CSV replacement, reset, restore, and local database corruption. On startup, the app attempts recovery from the newest valid snapshot. They are not off-site backups. Configure your host/cloud provider to back up the `pump_data` volume to a separate account or storage location and periodically practice restoring it.
-- A backup restore brings back readings only; login accounts and passwords still come from deployment environment variables.
-- API request and dataset-management events are written to container stdout. Connect container logs to the host's log service if you need retention after container replacement.
-
-If you already have a `pump_data` volume created by an older root-running container, transfer ownership once before upgrading:
+From PowerShell in the project directory:
 
 ```powershell
-docker compose run --rm --no-deps --user 0:0 --cap-add CHOWN --entrypoint sh backend -c "chown -R 10001:10001 /data"
+.\start.ps1
 ```
 
-To stop the app, run `docker compose down`. The named data volume remains. To remove the volume and its dataset, run `docker compose down --volumes`.
+For the first installation or after dependency changes:
 
-## Run without Docker
+```powershell
+.\start.ps1 -Install
+```
 
-### Backend
+Open <http://127.0.0.1:3000>. Local demo accounts are `admin / PumpDemo2026!`, `operator / OperatorDemo2026!`, and `viewer / ViewerDemo2026!`. The script keeps its local secret and settings in ignored `.local/demo-settings.json`; supplied environment variables or a root `.env` take precedence. These accounts are for your own computer. Production mode refuses local authentication.
+
+Stop the background services with `./stop.ps1`. Logs are in `.local/`. Existing processes on ports 3000 or 8000 must be stopped before using the startup script. Python 3.12+, Node.js 22+, and npm are required. Installing dependencies needs internet access. Local operation uses a separate normalized SQLite database (`backend/app/data/equipment.sqlite3`) when `DATABASE_URL` is unset.
+
+To run the services in your own terminals instead:
 
 ```powershell
 cd backend
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-python ml/generate_data.py
-python ml/train_model.py
-# Set SCADA_AUTH_SECRET, SCADA_ADMIN_USERNAME, and SCADA_ADMIN_PASSWORD in this shell first.
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+$env:SCADA_AUTH_SECRET = .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))"
+$env:SCADA_ADMIN_USERNAME = "admin"
+$env:SCADA_ADMIN_PASSWORD = "PumpDemo2026!"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### Frontend
+In another terminal: `cd frontend` and `npm run dev`.
 
-In a second terminal:
+## What changed in v2
+
+- **Fleet first:** readable machine cards, shared equipment details, and separate Fleet, Alarms, History, and Settings navigation. Every machine has an equipment name, service, location, profile, and source.
+- **Defined measurements:** motor bearing temperature (°C), pump discharge pressure (PSI), motor housing vibration (mm/s), supply voltage (V), and line current (A). A motor does not store a dummy pressure reading.
+- **Normalized storage:** equipment, samples, metric readings, latest values, alarm state, transitions, and notification delivery are stored independently. PostgreSQL and local SQLite use the same SQLAlchemy schema.
+- **Continuous ingestion:** a background supervisor runs even with no dashboard open. A database lease prevents two supervisors from generating duplicate streams. The process receives simulation readings, checks freshness, evaluates rules and dispatches configured notifications. Independent deployment can be split later; this release runs the supervisor alongside the API.
+- **Integrity:** timestamped samples require a machine, configured source, unique source/machine/sample ID, metric values and units. Duplicate retries are idempotent. A reused ID with changed data is rejected. Explicit supported conversions normalize values. Invalid and conflicting samples are recorded as rejections. Late readings are retained but cannot overwrite newer values or recover alarms.
+- **Freshness:** expected metrics are checked for each asset. Missing or old data leaves last known values visible and raises a separate telemetry incident. Duplicate or partial samples cannot conceal missing required metrics.
+- **Alarm lifecycle:** one incident per metric, a recorded severity escalation, separate acknowledgement, configurable sustained trigger and recovery durations, and recovery hysteresis. Missing samples interrupt continuity and never clear equipment incidents. Prolonged telemetry loss escalates after five minutes.
+- **Roles:** viewers read; operators read and acknowledge; administrators also configure machines, operate the simulator and restore backups. API permissions enforce the same rules as the UI.
+- **Production identity:** optional OpenID Connect code flow with PKCE (`oidc-client-ts`) and verified RS256 access tokens (`PyJWT`). Local demo tokens also use the standard JWT library.
+- **Operations:** JSON request logs with request IDs, a worker-aware health endpoint, opt-in OTLP HTTP traces/request metrics, a durable HTTPS notification outbox and portable full-state backups.
+
+The synthetic ML diagnosis, destructive dataset reset, and raw CSV replacement are removed from the operational UI and API. Their old implementation remains in Git history and legacy source files for reference. The new ingestion API is the supported path for incoming data.
+
+Legacy ML/data-processing dependencies are separated into `backend/requirements-legacy-ml.txt`. The operational service does not load pickle models or require pandas/scikit-learn. Docker build contexts exclude local databases, snapshots, model files and virtual environments. The previously tracked Python environment was removed from Git tracking; local installed files remain intact.
+
+## Configure and add equipment
+
+`backend/app/equipment_config.json` defines the site, metric labels, canonical units and valid ranges, equipment profiles, and seed assets. Add an asset through **Settings → Add machine**, or add a seed entry before startup. Machines reuse the same views; no new dashboard page is needed. Profile definitions are validated on startup. Changes to rules or definitions require restarting the backend and reviewing their effect on active incidents.
+
+Each profile declares metrics, sample interval, stale timeout, rule IDs, severities, trigger duration, recovery duration and recovery thresholds. For a metric with warning and critical rules, one incident is raised and escalated; it remains active until the lower recovery boundary is satisfied. Existing acknowledgements survive escalation and restart. Machine commands and setpoints are not supported.
+
+## Try the complete alarm workflow
+
+1. Sign in as admin. In Settings, set MC 3 to **High temperature**.
+2. Wait approximately 10 seconds: readings arrive every five seconds and must sustain the trigger for five seconds.
+3. Open Alarms and acknowledge the incident. Operators can do this; viewers cannot.
+4. Set MC 3 back to **Normal readings**. After sustained recovery readings, the same incident is marked cleared and remains in history.
+5. Pause readings for MC 3 for at least 15 seconds. Its fleet card becomes stale and a separate telemetry alarm appears. Other machines continue reporting.
+6. Resume readings. The telemetry event clears when all required metrics are fresh. Expand an event to inspect its transition history.
+
+Simulation settings and sequences persist. Restarting the API retains readings, alarms, acknowledgements and a paused feed. A worker takes over an abandoned lease after ten seconds. Real telemetry can only be piloted after an approved source and site-specific rules are supplied.
+
+## Send readings
+
+Set a random `INGESTION_API_KEY` of at least 32 characters. An approved gateway sends `POST /api/ingest` with `X-Ingestion-Key`. Its source must match the configured asset source. Example payload:
+
+```json
+{
+  "machine_id": "MC_01",
+  "source": "simulator",
+  "sample_id": "unique-source-sequence-123",
+  "measured_at": "2026-12-09T12:00:00Z",
+  "metrics": {
+    "Temperature": {"value": 140, "unit": "°F"},
+    "Pressure": {"value": 275.79, "unit": "kPa"}
+  }
+}
+```
+
+Replace the example time with the actual measurement time. Supported conversions are °F/K to °C, kPa/bar to PSI, in/s to mm/s, mV to V and mA to A. Unknown units are rejected. Timezones are required, and timestamps more than 60 seconds ahead are rejected. All required profile metrics must arrive within the freshness window. Integration credentials are separate from operator sessions. Rotate and scope them at the gateway/network boundary for a site deployment.
+
+## Existing data and migration
+
+The old `pump_monitor.sqlite3` is opened read-only on first startup. Readings and original alarm records are imported into the operational database exactly once. The source file and its snapshots remain untouched. Unsupported legacy machine IDs are retained with a profile-needs-review label. Legacy timestamps without timezone information are interpreted using `LEGACY_TIMEZONE` (default `Asia/Kolkata`); review that assumption before importing site data.
+
+Imported events are labeled **Imported history**, rather than being treated as current sensor incidents. Original raised/acknowledged/cleared fields and the original event payload remain available in history and backups. Migration does not mark old measurements as freshly received.
+
+For PostgreSQL, set `DATABASE_URL` and explicitly import an existing source when necessary:
 
 ```powershell
-cd frontend
-npm ci
-npm run dev
+cd backend
+$env:DATABASE_URL = "postgresql+psycopg://user:password@host:5432/equipment"
+.\.venv\Scripts\python.exe -m app.migration "C:\path\pump_monitor.sqlite3"
 ```
 
-Open `http://localhost:3000`. The frontend defaults to the local API URL. For another API host, set `NEXT_PUBLIC_API_URL` before building the frontend. The backend's `CORS_ALLOWED_ORIGINS` must include the frontend's origin.
+Schema versions live in `schema_migrations`. The v1 migration creates the normalized schema; future structural changes must add numbered migrations. Moving an already running v2 database from SQLite to PostgreSQL can use an exported operational JSON backup and restore against a matching profile configuration.
 
-## Configuration
+## Backup and recovery
 
-| Variable | Purpose | Default |
-|---|---|---|
-| `NEXT_PUBLIC_API_URL` | API URL used by the browser; set this to the hosted API URL for a remote deployment | `http://localhost:8000` |
-| `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed by FastAPI | local frontend origins |
-| `SCADA_AUTH_SECRET` | Random secret for signing short-lived access tokens; at least 32 characters | required for sign-in |
-| `SCADA_ADMIN_USERNAME`, `SCADA_ADMIN_PASSWORD` | Administrator account; admin can reset simulated data | required for sign-in |
-| `SCADA_VIEWER_USERNAME`, `SCADA_VIEWER_PASSWORD` | Optional read-only dashboard account | unset |
-| `SCADA_DATA_FILE` | CSV dataset path | `backend/app/data/sensor_data.csv` |
-| `SCADA_DB_FILE` | SQLite database path | next to the CSV locally; `/data/pump_monitor.sqlite3` in Compose |
-| `SCADA_MODEL_FILE` | Trained model path | `backend/app/models/model.pkl` |
-| `SCADA_BACKUP_RETENTION_COUNT` | Newest automatic database snapshots to keep | `14` |
-| `SCADA_MAX_BACKUP_UPLOAD_BYTES` | Maximum backup file accepted by the restore screen | `536870912` (512 MiB) |
-| `TELEMETRY_MODE` | Health endpoint's declared data mode | `simulation` |
-| `API_PORT`, `WEB_PORT` | Host ports used by Compose | `8000`, `3000` |
-| `API_BIND_ADDRESS`, `WEB_BIND_ADDRESS` | Host interfaces that publish Compose ports; defaults to loopback so they are not directly exposed to the public internet | `127.0.0.1` |
+Admin backup downloads include assets, readings, latest values, rule state, alarm lifecycle, acknowledgements, simulation controls, and notification state. JSON files include a checksum and compatible profile definitions. Restore validates the format and saves a local snapshot before replacing state in a transaction. Invalid restore attempts roll back. The latest 14 pre-restore snapshots are kept in `OPERATIONAL_BACKUP_DIR`.
 
-For a hosted deployment, build the frontend with its public HTTPS API URL, and configure the backend's CORS allowlist to the frontend's HTTPS origin. The Compose ports bind to loopback by default; put a TLS reverse proxy in front and route only the required public traffic through it. Store secrets in the host's secret manager. This Compose setup is a **single-backend-instance starter**, not a horizontally scalable or high-availability production architecture: SQLite and the in-memory rate limiter are local to one instance. Multiple replicas need a shared production database, migrations, shared rate limiting, and a tested backup plan. The application has no real equipment/PLC connector, external identity provider, alert delivery, or off-site backup scheduler; those need to be selected and configured for the deployment.
+The checksum detects accidental corruption; it is not a digital signature. Only restore files from trusted storage. Login configuration and credentials are never exported. The HTTP restore limit is 64 MB and one million total rows. Larger deployments need native database backups and recovery. Configure managed PostgreSQL backups with point-in-time recovery and an off-site destination; a local snapshot is not protection against losing the host. Practice a restore in a separate environment before relying on the system.
 
-### Deployment readiness limits
+## PostgreSQL deployment
 
-This repository can be built and run as a secured **simulation application**. It is not yet suitable for operational decisions about physical equipment. Telemetry is synthetic, limits are examples, and the model is trained on synthetic data. Before using real equipment data, a qualified controls/maintenance engineer must approve the sensor units, connection method, network boundary, alarm limits, and response procedure. Do not connect control outputs or use the model score for safety decisions.
+Copy `.env.example` to `.env`, replace the sample passwords and secrets, then run `docker compose up --build`. Compose includes PostgreSQL 17, the backend and the frontend. The `equipment_database` volume stores operational data; the original `pump_data` volume remains available for legacy import and local snapshots. Generate a URL-safe PostgreSQL password because Compose interpolates it into the connection URL.
 
-Before public deployment, set unique production credentials and a random auth secret, set the frontend API URL and exact CORS origin, terminate TLS, configure off-site volume backups and monitoring, and verify a restore in the target host. Your hosting account, domain, TLS, secret values, and backup destination cannot be provisioned from this repository; deployment is not literally one click until those are supplied.
+For public hosting, set `APP_ENV=production`, `AUTH_MODE=oidc`, an approved telemetry mode/source, and the OIDC settings. Register the frontend's exact origin plus `/` as the provider callback and logout URL. Configure an API audience and a browser public client using authorization code plus PKCE. The configured roles claim is an array: `equipment-admin`, `equipment-operator`; all other authenticated users are viewers. The default is the top-level `roles` claim; map your provider's claims accordingly. The API verifies issuer, audience, expiry, required claims and an RS256 signing key from the configured HTTPS JWKS endpoint. Account recovery and MFA belong to the chosen provider.
 
-## CSV format
-
-Uploads must be CSV files at most 20 MB with these columns:
+Set the exact `CORS_ALLOWED_ORIGINS` and build `NEXT_PUBLIC_API_URL` for the public HTTPS API. `deploy/Caddyfile` and `docker-compose.production.yml` provide a TLS reverse proxy:
 
 ```text
-Time,Machine,Temperature,Pressure,Vibration,Voltage,Current,Fault
+docker compose -f docker-compose.yml -f docker-compose.production.yml up --build
 ```
 
-`Time` must be parseable as a date/time. Sensor columns must be finite numeric values. `Fault` must be `0` or `1`. Upload replaces the current dataset in SQLite. The sample model is not retrained on uploaded files.
+This needs a real `PUBLIC_DOMAIN` pointed at the host and inbound ports 80/443. Keep database access private. Compose binds raw API/web ports to loopback. Ingestion permits read-only measurements, never control outputs.
 
-## Project structure
+This release is a single API deployment with a leased ingestion supervisor, not a complete high-availability installation. The request limiter and local demo login limiter are process-local; configure a shared edge rate limit before running API replicas. Database retention/partitioning, high-volume downsampling, external gateway buffering, shared rate limiting, managed recovery and on-call procedures depend on the pilot workload and host.
 
-```text
-backend/app/       FastAPI API, validation, analytics, alarms, and model inference
-backend/ml/        Synthetic data generator and model training script
-frontend/app/      Next.js dashboard and visual styles
-docker-compose.yml Local deployable frontend + backend stack
+## Notifications and monitoring
+
+`ALARM_WEBHOOK_URL` enables an HTTPS receiver. Set `ALARM_WEBHOOK_SECRET` for HMAC-SHA256 verification of the exact request body (`X-Equipment-Signature`). Delivery is at least once: receivers must deduplicate `Idempotency-Key`. State transitions are queued transactionally, retry with exponential delay up to eight attempts, and remain recorded if delivery fails. If no receiver is configured, events stay queued; the app does not claim they were delivered. Configure receiver-side routing/escalation, credentials, and alerting for a non-empty/dead-letter queue before operational use.
+
+`/health` returns 503 when the database, authentication configuration or ingestion heartbeat is unavailable. Stale machines remain visible independently of app health. Standard output contains structured request/error logs. `OTEL_EXPORTER_OTLP_ENDPOINT` enables OTLP HTTP traces and request metrics; `OTEL_EXPORTER_OTLP_HEADERS` supplies collector authentication where needed. No external collector is contacted when unset. Hosting must retain logs, monitor readiness and notify someone when the app fails.
+
+## Verification
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-## Before connecting real equipment
+The tests cover duplicate/conflicting samples, conversion/rejection, late data, partial metrics, per-machine stale state, trigger/recovery continuity, severity escalation, restart persistence, legacy import, backup recovery, notification retries, ingestion lease ownership, API permissions and identity-token validation. CI runs service tests with SQLite and PostgreSQL, frontend lint/build and container builds. PostgreSQL service tests use a **dedicated disposable database** via `TEST_DATABASE_URL`; they drop their schema and must never point at real data.
 
-When a pilot site is available, select one machine and an approved read-only source such as a historian export or isolated gateway. Confirm units and sample timing, and have a qualified controls/maintenance engineer validate the profile rules. Keep commands, setpoints, and safety functions in the site's existing control system. Before operational use, review the network boundary, audit requirements, backup recovery, HTTPS, and monitoring. Do not use the synthetic model score for safety decisions. OT systems have distinct safety, reliability, and cybersecurity needs; see [NIST SP 800-82](https://csrc.nist.gov/pubs/sp/800/82/r3/final).
+Frontend checks: `npm run lint` and `npm run build`. History currently returns at most the latest 2,000 readings in the selected period; the UI labels that limit. Alarm views show the latest 500 events; all events remain stored and included in backups.
+
+## Pilot boundary
+
+Choose a real site, machine and approved read-only gateway/historian/API. Validate sensor locations, units, sample timing, network access and alarm responses with the site's engineer. Commands, setpoints and safety functions remain in the existing control system. The generated data and example rules do not validate physical equipment. Reference: [NIST Guide to Operational Technology Security](https://csrc.nist.gov/pubs/sp/800/82/r3/final).

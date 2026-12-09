@@ -9,9 +9,6 @@ COPY app ./app
 COPY ml ./ml
 COPY docker-entrypoint.sh ./docker-entrypoint.sh
 
-# Train with the exact scikit-learn version installed in this image.
-RUN python ml/train_model.py
-
 RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --home-dir /srv/app app \
     && mkdir -p /data \
@@ -19,8 +16,9 @@ RUN groupadd --system --gid 10001 app \
 
 ENV PYTHONPATH=/srv \
     TELEMETRY_MODE=simulation \
-    SCADA_DATA_FILE=/data/sensor_data.csv \
-    SCADA_MODEL_FILE=/srv/app/models/model.pkl \
+    SCADA_DB_FILE=/data/pump_monitor.sqlite3 \
+    DATABASE_URL=sqlite:////data/equipment.sqlite3 \
+    OPERATIONAL_BACKUP_DIR=/data/operational-backups \
     HOST=0.0.0.0 \
     PORT=8000
 

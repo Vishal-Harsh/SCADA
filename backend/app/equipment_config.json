@@ -2,43 +2,372 @@
   "profiles": {
     "pump": {
       "label": "Pump",
-      "description": "Motor-driven pump",
-      "metrics": ["Temperature", "Pressure", "Vibration", "Voltage", "Current"],
+      "description": "Centrifugal water pump with electric drive",
+      "metrics": [
+        "Temperature",
+        "Pressure",
+        "Vibration",
+        "Voltage",
+        "Current"
+      ],
       "rules": [
-        {"metric": "Temperature", "operator": "gt", "threshold": 70, "severity": "WARNING", "unit": "°C", "message": "Temperature is above the configured warning limit."},
-        {"metric": "Temperature", "operator": "gt", "threshold": 80, "severity": "CRITICAL", "unit": "°C", "message": "Temperature is above the configured limit."},
-        {"metric": "Pressure", "operator": "gt", "threshold": 48, "severity": "WARNING", "unit": "PSI", "message": "Pressure is above the configured warning limit."},
-        {"metric": "Pressure", "operator": "gt", "threshold": 55, "severity": "CRITICAL", "unit": "PSI", "message": "Pressure is above the configured limit."},
-        {"metric": "Vibration", "operator": "gt", "threshold": 5, "severity": "WARNING", "unit": "mm/s", "message": "Vibration is above the configured warning limit."},
-        {"metric": "Vibration", "operator": "gt", "threshold": 8, "severity": "CRITICAL", "unit": "mm/s", "message": "Vibration is above the configured critical limit."},
-        {"metric": "Voltage", "operator": "outside", "low": 195, "high": 245, "severity": "WARNING", "unit": "V", "message": "Voltage is outside the configured range."},
-        {"metric": "Current", "operator": "gt", "threshold": 17, "severity": "WARNING", "unit": "A", "message": "Current is above the configured warning limit."},
-        {"metric": "Current", "operator": "gt", "threshold": 20, "severity": "CRITICAL", "unit": "A", "message": "Current is above the configured limit."},
-        {"metric": "Fault", "operator": "eq", "threshold": 1, "severity": "CRITICAL", "unit": "", "message": "The equipment sample is marked as a fault."}
-      ]
+        {
+          "metric": "Temperature",
+          "operator": "gt",
+          "threshold": 70,
+          "severity": "WARNING",
+          "unit": "°C",
+          "message": "Temperature is above the configured warning limit.",
+          "id": "temperature-warning",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 68
+        },
+        {
+          "metric": "Temperature",
+          "operator": "gt",
+          "threshold": 80,
+          "severity": "CRITICAL",
+          "unit": "°C",
+          "message": "Temperature is above the configured limit.",
+          "id": "temperature-critical",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 78
+        },
+        {
+          "metric": "Pressure",
+          "operator": "gt",
+          "threshold": 48,
+          "severity": "WARNING",
+          "unit": "PSI",
+          "message": "Pressure is above the configured warning limit.",
+          "id": "pressure-warning",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 47.5
+        },
+        {
+          "metric": "Pressure",
+          "operator": "gt",
+          "threshold": 55,
+          "severity": "CRITICAL",
+          "unit": "PSI",
+          "message": "Pressure is above the configured limit.",
+          "id": "pressure-critical",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 54.5
+        },
+        {
+          "metric": "Vibration",
+          "operator": "gt",
+          "threshold": 5,
+          "severity": "WARNING",
+          "unit": "mm/s",
+          "message": "Vibration is above the configured warning limit.",
+          "id": "vibration-warning",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 4.5
+        },
+        {
+          "metric": "Vibration",
+          "operator": "gt",
+          "threshold": 8,
+          "severity": "CRITICAL",
+          "unit": "mm/s",
+          "message": "Vibration is above the configured critical limit.",
+          "id": "vibration-critical",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 7.5
+        },
+        {
+          "metric": "Voltage",
+          "operator": "outside",
+          "low": 195,
+          "high": 245,
+          "severity": "WARNING",
+          "unit": "V",
+          "message": "Voltage is outside the configured range.",
+          "id": "voltage-warning",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_low": 200,
+          "recovery_high": 240
+        },
+        {
+          "metric": "Current",
+          "operator": "gt",
+          "threshold": 17,
+          "severity": "WARNING",
+          "unit": "A",
+          "message": "Current is above the configured warning limit.",
+          "id": "current-warning",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 16.5
+        },
+        {
+          "metric": "Current",
+          "operator": "gt",
+          "threshold": 20,
+          "severity": "CRITICAL",
+          "unit": "A",
+          "message": "Current is above the configured limit.",
+          "id": "current-critical",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 19.5
+        },
+        {
+          "metric": "Fault",
+          "operator": "eq",
+          "threshold": 1,
+          "severity": "CRITICAL",
+          "unit": "boolean",
+          "message": "The equipment sample is marked as a fault.",
+          "id": "fault-critical",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5
+        }
+      ],
+      "sample_interval_seconds": 5,
+      "stale_after_seconds": 15
     },
     "motor": {
       "label": "Motor",
-      "description": "Electric drive motor",
-      "metrics": ["Temperature", "Vibration", "Voltage", "Current"],
+      "description": "Electric circulation-system drive motor",
+      "metrics": [
+        "Temperature",
+        "Vibration",
+        "Voltage",
+        "Current"
+      ],
       "rules": [
-        {"metric": "Temperature", "operator": "gt", "threshold": 75, "severity": "WARNING", "unit": "°C", "message": "Motor temperature is above the configured warning limit."},
-        {"metric": "Temperature", "operator": "gt", "threshold": 85, "severity": "CRITICAL", "unit": "°C", "message": "Motor temperature is above the configured limit."},
-        {"metric": "Vibration", "operator": "gt", "threshold": 4.5, "severity": "WARNING", "unit": "mm/s", "message": "Motor vibration is above the configured warning limit."},
-        {"metric": "Vibration", "operator": "gt", "threshold": 7, "severity": "CRITICAL", "unit": "mm/s", "message": "Motor vibration is above the configured critical limit."},
-        {"metric": "Voltage", "operator": "outside", "low": 195, "high": 245, "severity": "WARNING", "unit": "V", "message": "Motor voltage is outside the configured range."},
-        {"metric": "Current", "operator": "gt", "threshold": 15, "severity": "WARNING", "unit": "A", "message": "Motor current is above the configured warning limit."},
-        {"metric": "Current", "operator": "gt", "threshold": 18, "severity": "CRITICAL", "unit": "A", "message": "Motor current is above the configured limit."},
-        {"metric": "Fault", "operator": "eq", "threshold": 1, "severity": "CRITICAL", "unit": "", "message": "The motor sample is marked as a fault."}
-      ]
+        {
+          "metric": "Temperature",
+          "operator": "gt",
+          "threshold": 75,
+          "severity": "WARNING",
+          "unit": "°C",
+          "message": "Motor temperature is above the configured warning limit.",
+          "id": "temperature-warning",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 73
+        },
+        {
+          "metric": "Temperature",
+          "operator": "gt",
+          "threshold": 85,
+          "severity": "CRITICAL",
+          "unit": "°C",
+          "message": "Motor temperature is above the configured limit.",
+          "id": "temperature-critical",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 83
+        },
+        {
+          "metric": "Vibration",
+          "operator": "gt",
+          "threshold": 4.5,
+          "severity": "WARNING",
+          "unit": "mm/s",
+          "message": "Motor vibration is above the configured warning limit.",
+          "id": "vibration-warning",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 4.0
+        },
+        {
+          "metric": "Vibration",
+          "operator": "gt",
+          "threshold": 7,
+          "severity": "CRITICAL",
+          "unit": "mm/s",
+          "message": "Motor vibration is above the configured critical limit.",
+          "id": "vibration-critical",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 6.5
+        },
+        {
+          "metric": "Voltage",
+          "operator": "outside",
+          "low": 195,
+          "high": 245,
+          "severity": "WARNING",
+          "unit": "V",
+          "message": "Motor voltage is outside the configured range.",
+          "id": "voltage-warning",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_low": 200,
+          "recovery_high": 240
+        },
+        {
+          "metric": "Current",
+          "operator": "gt",
+          "threshold": 15,
+          "severity": "WARNING",
+          "unit": "A",
+          "message": "Motor current is above the configured warning limit.",
+          "id": "current-warning",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 14.5
+        },
+        {
+          "metric": "Current",
+          "operator": "gt",
+          "threshold": 18,
+          "severity": "CRITICAL",
+          "unit": "A",
+          "message": "Motor current is above the configured limit.",
+          "id": "current-critical",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5,
+          "recovery_threshold": 17.5
+        },
+        {
+          "metric": "Fault",
+          "operator": "eq",
+          "threshold": 1,
+          "severity": "CRITICAL",
+          "unit": "boolean",
+          "message": "The motor sample is marked as a fault.",
+          "id": "fault-critical",
+          "trigger_seconds": 5,
+          "recovery_seconds": 5
+        }
+      ],
+      "sample_interval_seconds": 5,
+      "stale_after_seconds": 15
     }
   },
   "machines": [
-    {"id": "MC_01", "name": "MC 1", "profile": "pump"},
-    {"id": "MC_02", "name": "MC 2", "profile": "pump"},
-    {"id": "MC_03", "name": "MC 3", "profile": "pump"},
-    {"id": "MC_04", "name": "MC 4", "profile": "pump"},
-    {"id": "MC_05", "name": "MC 5", "profile": "pump"},
-    {"id": "MT_01", "name": "Motor 1", "profile": "motor"}
-  ]
+    {
+      "id": "MC_01",
+      "name": "MC 1",
+      "profile": "pump",
+      "equipment_name": "Cooling-water circulation pump",
+      "service": "Cooling-water circulation",
+      "location": "Demo plant · Pump room",
+      "manufacturer": "Unspecified — fictional demo asset",
+      "model": "Unspecified",
+      "data_source": "simulator"
+    },
+    {
+      "id": "MC_02",
+      "name": "MC 2",
+      "profile": "pump",
+      "equipment_name": "Cooling-water circulation pump",
+      "service": "Cooling-water circulation",
+      "location": "Demo plant · Pump room",
+      "manufacturer": "Unspecified — fictional demo asset",
+      "model": "Unspecified",
+      "data_source": "simulator"
+    },
+    {
+      "id": "MC_03",
+      "name": "MC 3",
+      "profile": "pump",
+      "equipment_name": "Cooling-water circulation pump",
+      "service": "Cooling-water circulation",
+      "location": "Demo plant · Pump room",
+      "manufacturer": "Unspecified — fictional demo asset",
+      "model": "Unspecified",
+      "data_source": "simulator"
+    },
+    {
+      "id": "MC_04",
+      "name": "MC 4",
+      "profile": "pump",
+      "equipment_name": "Cooling-water circulation pump",
+      "service": "Cooling-water circulation",
+      "location": "Demo plant · Pump room",
+      "manufacturer": "Unspecified — fictional demo asset",
+      "model": "Unspecified",
+      "data_source": "simulator"
+    },
+    {
+      "id": "MC_05",
+      "name": "MC 5",
+      "profile": "pump",
+      "equipment_name": "Cooling-water circulation pump",
+      "service": "Cooling-water circulation",
+      "location": "Demo plant · Pump room",
+      "manufacturer": "Unspecified — fictional demo asset",
+      "model": "Unspecified",
+      "data_source": "simulator"
+    },
+    {
+      "id": "MT_01",
+      "name": "Motor 1",
+      "profile": "motor",
+      "equipment_name": "Circulation-system drive motor",
+      "service": "Cooling-water circulation",
+      "location": "Demo plant · Pump room",
+      "manufacturer": "Unspecified — fictional demo asset",
+      "model": "Unspecified",
+      "data_source": "simulator"
+    }
+  ],
+  "site": {
+    "name": "Demo water circulation plant",
+    "description": "Fictional equipment. Generated readings and example alarm limits."
+  },
+  "metrics": {
+    "Temperature": {
+      "label": "Motor bearing temperature",
+      "unit": "°C",
+      "minimum": -50,
+      "maximum": 250,
+      "decimals": 1,
+      "simulation_value": 59
+    },
+    "Pressure": {
+      "label": "Pump discharge pressure",
+      "unit": "PSI",
+      "minimum": 0,
+      "maximum": 500,
+      "decimals": 1,
+      "simulation_value": 40
+    },
+    "Vibration": {
+      "label": "Motor housing vibration",
+      "unit": "mm/s",
+      "minimum": 0,
+      "maximum": 100,
+      "decimals": 2,
+      "simulation_value": 2.2
+    },
+    "Voltage": {
+      "label": "Motor supply voltage",
+      "unit": "V",
+      "minimum": 0,
+      "maximum": 1000,
+      "decimals": 1,
+      "simulation_value": 220
+    },
+    "Current": {
+      "label": "Motor line current",
+      "unit": "A",
+      "minimum": 0,
+      "maximum": 300,
+      "decimals": 1,
+      "simulation_value": 10
+    },
+    "Fault": {
+      "label": "Reported equipment fault",
+      "unit": "boolean",
+      "minimum": 0,
+      "maximum": 1,
+      "decimals": 0,
+      "simulation_value": 0
+    }
+  }
 }
