@@ -29,6 +29,7 @@ services:
       SCADA_DB_FILE: /data/pump_monitor.sqlite3
       OPERATIONAL_BACKUP_DIR: /data/operational-backups
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
       SCADA_AUTH_SECRET: ${SCADA_AUTH_SECRET:-}
       SCADA_ADMIN_USERNAME: ${SCADA_ADMIN_USERNAME:-}
       SCADA_ADMIN_PASSWORD: ${SCADA_ADMIN_PASSWORD:-}

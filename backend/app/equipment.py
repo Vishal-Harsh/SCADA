@@ -7,11 +7,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-CONFIG_PATH = Path(os.getenv("EQUIPMENT_CONFIG_FILE", Path(__file__).resolve().parent / "equipment_config.json"))
-
-
 def get_equipment_configuration() -> dict[str, Any]:
-    with CONFIG_PATH.open(encoding="utf-8") as config_file:
+    path = Path(os.getenv("EQUIPMENT_CONFIG_FILE") or Path(__file__).resolve().parent / "equipment_config.json")
+    with path.open(encoding="utf-8") as config_file:
         configuration = json.load(config_file)
     profiles = configuration.get("profiles", {})
     machines = configuration.get("machines", [])

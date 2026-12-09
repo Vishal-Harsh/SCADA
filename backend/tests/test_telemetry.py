@@ -7,10 +7,14 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import unittest
+import uuid
 from unittest.mock import patch
 
 from sqlalchemy import func, select
+from sqlalchemy.engine import make_url
+from sqlalchemy.schema import CreateSchema, DropSchema
 from app import storage as db
 from app.backup import export_backup, restore_backup
 from app.equipment import get_equipment_configuration
@@ -30,13 +34,21 @@ class Clock:
         self.now += timedelta(seconds=seconds)
 
 
-class TelemetryTests(unittest.TestCase):
+class TelemetryFixture:
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.url = os.getenv("TEST_DATABASE_URL") or f"sqlite:///{Path(self.temporary.name).as_posix()}/test.sqlite3"
-        engine = db.database_engine(self.url)
+        self.test_schema = None
+        self.base_engine = None
         if os.getenv("TEST_DATABASE_URL"):
-            db.metadata.drop_all(engine)
+            if make_url(self.url).get_backend_name() != "postgresql":
+                raise ValueError("TEST_DATABASE_URL must point to PostgreSQL.")
+            self.test_schema = "equipment_test_" + uuid.uuid4().hex
+            self.base_engine = db.database_engine(self.url)
+            with self.base_engine.begin() as connection:
+                connection.execute(CreateSchema(self.test_schema))
+            self.url = make_url(self.url).update_query_dict({"options": f"-csearch_path={self.test_schema}"}).render_as_string(hide_password=False)
+        engine = db.database_engine(self.url)
         self.clock = Clock()
         self.service = TelemetryService(engine, clock=self.clock)
         self.counter = 0
@@ -46,6 +58,10 @@ class TelemetryTests(unittest.TestCase):
     def tearDown(self):
         self.environment.stop()
         self.service.engine.dispose()
+        if self.base_engine:
+            with self.base_engine.begin() as connection:
+                connection.execute(DropSchema(self.test_schema, cascade=True))
+            self.base_engine.dispose()
         self.temporary.cleanup()
 
     def sample(self, machine="MC_03", temperature=60, **changes):
@@ -64,6 +80,8 @@ class TelemetryTests(unittest.TestCase):
         self.service.ingest(self.sample(temperature=90))
         return next(a for a in self.service.snapshot()["alarms"] if a["rule_id"] == "temperature")
 
+
+class TelemetryTests(TelemetryFixture, unittest.TestCase):
     def test_alarm_acknowledgement_and_restart_recovery(self):
         alarm = self.temperature_alarm()
         self.service.acknowledge(alarm["id"], "operator-7")
@@ -200,6 +218,58 @@ class TelemetryTests(unittest.TestCase):
         self.assertFalse(second._claim())
         self.clock.advance(11)
         self.assertTrue(second._claim())
+
+    def test_expired_worker_cannot_write_after_takeover(self):
+        first, second = IngestionWorker(self.service), IngestionWorker(self.service)
+        first.tick()
+        self.clock.advance(11)
+        self.assertTrue(second._claim())
+        self.assertFalse(first._produce_sample("MC_01"))
+        second.tick()
+        with self.service.engine.connect() as connection:
+            sequence = connection.execute(select(db.controls.c.sequence).where(db.controls.c.machine_id == "MC_01")).scalar_one()
+        self.assertEqual(sequence, 2)
+
+    def test_sample_and_simulator_sequence_roll_back_together(self):
+        worker = IngestionWorker(self.service)
+        self.assertTrue(worker._claim())
+        with patch.object(self.service, "_ingest", side_effect=OSError("storage failure")):
+            with self.assertRaises(OSError):
+                worker._produce_sample("MC_01")
+        with self.service.engine.connect() as connection:
+            sequence = connection.execute(select(db.controls.c.sequence).where(db.controls.c.machine_id == "MC_01")).scalar_one()
+        self.assertEqual(sequence, 0)
+
+    def test_slow_notification_receiver_does_not_hold_ingestion_lock(self):
+        self.temperature_alarm()
+        worker = IngestionWorker(self.service)
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+        def receiver(_event):
+            entered.set()
+            release.wait(5)
+        delivery = threading.Thread(target=lambda: worker.deliver_notifications(receiver))
+        delivery.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            self.clock.advance(5)
+            producer = threading.Thread(target=lambda: (worker.tick(), done.set()))
+            producer.start()
+            self.assertTrue(done.wait(3), "Notification delivery blocked ingestion.")
+            producer.join()
+        finally:
+            release.set()
+            delivery.join(5)
+
+    def test_concurrent_duplicate_is_processed_once_across_connections(self):
+        other = TelemetryService(db.database_engine(self.url), clock=self.clock)
+        from concurrent.futures import ThreadPoolExecutor
+        body = self.sample()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda service: service.ingest(body)["status"], (self.service, other)))
+            self.assertCountEqual(results, ["accepted", "duplicate"])
+        finally:
+            other.engine.dispose()
 
     def test_backup_restores_acknowledgements_and_rejects_corruption(self):
         alarm = self.temperature_alarm()

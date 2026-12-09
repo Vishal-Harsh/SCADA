@@ -1,5 +1,5 @@
 """Transactional ingestion and alarm state, independent of HTTP polling."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -56,11 +56,13 @@ def canonical_value(value, unit, definition):
 
 
 class TelemetryService:
-    def __init__(self, engine=None, configuration=None, clock=utcnow):
+    def __init__(self, engine=None, configuration=None, clock=utcnow, initialize=True):
         self.engine = engine or db.database_engine()
         self.configuration = configuration or get_equipment_configuration()
         self.clock = clock
         self.lock = threading.RLock()
+        if not initialize:
+            return
         db.migrate(self.engine)
         with self.transaction() as connection:
             if self.engine.dialect.name == "postgresql":
@@ -72,12 +74,29 @@ class TelemetryService:
                 connection.execute(db.state.insert().values(key="monitoring_started_at", value=timestamp(clock())))
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, exclusive=False):
         with self.lock, self.engine.connect() as connection:
             if self.engine.dialect.name == "sqlite":
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
             else:
                 connection.begin()
+                lock = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+                connection.execute(text(f"SELECT {lock}(7081243)"))
+            try:
+                yield connection
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    @contextmanager
+    def read_transaction(self):
+        with self.lock, self.engine.connect() as connection:
+            if self.engine.dialect.name == "postgresql":
+                connection = connection.execution_options(isolation_level="REPEATABLE READ")
+                connection.begin()
+            else:
+                connection.exec_driver_sql("BEGIN")
             try:
                 yield connection
                 connection.commit()
@@ -119,7 +138,7 @@ class TelemetryService:
                 connection.execute(db.rejections.insert().values(id=new_id(), machine_id=str(sample.get("machine_id", ""))[:80], sample_id=str(sample.get("sample_id", ""))[:160], received_at=now, reason=str(error)[:2000]))
             raise ValueError(str(error)) from error
 
-    def _ingest(self, sample, now):
+    def _ingest(self, sample, now, connection=None):
         measured = timestamp(sample["measured_at"])
         if datetime.fromisoformat(measured) > datetime.fromisoformat(now) + timedelta(seconds=60):
             raise ValueError("Measurement time is too far in the future.")
@@ -129,7 +148,7 @@ class TelemetryService:
         values = sample["metrics"]
         if not isinstance(values, dict) or not values or len(values) > 100:
             raise ValueError("A sample must contain between 1 and 100 metrics.")
-        with self.transaction() as connection:
+        with (self.transaction() if connection is None else nullcontext(connection)) as connection:
             asset = self._asset(connection, machine_id, lock=True)
             if source != asset["data_source"]:
                 raise ValueError("Sample source does not match this machine's configured data source.")
@@ -287,7 +306,7 @@ class TelemetryService:
 
     def snapshot(self):
         now = timestamp(self.clock())
-        with self.engine.connect() as connection:
+        with self.read_transaction() as connection:
             asset_rows = connection.execute(select(db.assets)).mappings().all()
             latest_rows = connection.execute(select(db.latest)).mappings().all()
             events = connection.execute(select(db.alarms).order_by(db.alarms.c.raised_at.desc()).limit(500)).mappings().all()

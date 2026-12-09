@@ -1,4 +1,4 @@
-param([switch]$Install)
+param([switch]$Install, [switch]$Optimized)
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath($PSScriptRoot)
 $backendRoot = Join-Path $projectRoot 'backend'
@@ -58,19 +58,44 @@ foreach ($port in @(8000, 3000)) {
         throw "Port $port is already in use. Stop the existing app first, then run this script again."
     }
 }
+Push-Location $backendRoot
+try {
+    & $python -m app.deployment
+    if ($LASTEXITCODE -ne 0) { throw 'Configuration is incomplete. Correct the settings listed above before starting.' }
+} finally { Pop-Location }
+if ($Optimized) {
+    Push-Location $frontendRoot
+    try {
+        & npm.cmd run build -- --webpack
+        if ($LASTEXITCODE -ne 0) { throw 'Optimized frontend compilation failed. No servers were started.' }
+    } finally { Pop-Location }
+}
 $backendArguments = @('-m', 'uvicorn', 'app.main:app', '--app-dir', ('"' + $backendRoot + '"'), '--http', 'h11', '--host', '127.0.0.1', '--port', '8000')
 $backendProcess = Start-Process -FilePath $python -ArgumentList $backendArguments -WorkingDirectory $backendRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runtimeDirectory 'backend.log') -RedirectStandardError (Join-Path $runtimeDirectory 'backend-error.log')
 $nextBinary = Join-Path $frontendRoot 'node_modules/next/dist/bin/next'
-$frontendProcess = Start-Process -FilePath (Get-Command node.exe).Source -ArgumentList @(('"' + $nextBinary + '"'), 'dev', '--hostname', '127.0.0.1', '--port', '3000') -WorkingDirectory $frontendRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runtimeDirectory 'frontend.log') -RedirectStandardError (Join-Path $runtimeDirectory 'frontend-error.log')
+$frontendMode = if ($Optimized) { 'start' } else { 'dev' }
+try {
+    $frontendProcess = Start-Process -FilePath (Get-Command node.exe).Source -ArgumentList @(('"' + $nextBinary + '"'), $frontendMode, '--hostname', '127.0.0.1', '--port', '3000') -WorkingDirectory $frontendRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runtimeDirectory 'frontend.log') -RedirectStandardError (Join-Path $runtimeDirectory 'frontend-error.log')
+} catch {
+    if (-not $backendProcess.HasExited) { Stop-Process -Id $backendProcess.Id }
+    throw
+}
 @{ backend = $backendProcess.Id; frontend = $frontendProcess.Id } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runtimeDirectory 'processes.json')
 
 $apiReady = $false
+$webReady = $false
 for ($attempt = 0; $attempt -lt 40; $attempt++) {
-    try { $health = Invoke-RestMethod 'http://127.0.0.1:8000/health' -TimeoutSec 2; if ($health.status -eq 'ok') { $apiReady = $true; break } } catch { }
-    if ($backendProcess.HasExited) { break }
+    try { $health = Invoke-RestMethod 'http://127.0.0.1:8000/health' -TimeoutSec 2; $apiReady = $health.status -eq 'ok' } catch { }
+    try { $webReady = (Invoke-WebRequest 'http://127.0.0.1:3000' -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200 } catch { }
+    if ($apiReady -and $webReady) { break }
+    if ($backendProcess.HasExited -or $frontendProcess.HasExited) { break }
     Start-Sleep -Seconds 1
 }
-if (-not $apiReady) { throw 'Backend did not become ready. Read .local/backend-error.log; stop processes with ./stop.ps1.' }
+if (-not $apiReady -or -not $webReady) {
+    & (Join-Path $projectRoot 'stop.ps1')
+    throw 'The application did not become ready. Inspect .local/backend-error.log and .local/frontend-error.log. Startup processes were stopped.'
+}
+if ($Optimized) { Write-Output 'Optimized local preview: the Next.js development toolbar is disabled. This does not configure public hosting or real equipment.' }
 Write-Output 'Open http://127.0.0.1:3000'
 if (($env:AUTH_MODE -eq 'local' -or -not $env:AUTH_MODE) -and $env:SCADA_ADMIN_PASSWORD -eq $demo.SCADA_ADMIN_PASSWORD) {
     Write-Output ('Local demo login: ' + $demo.SCADA_ADMIN_USERNAME + ' / ' + $demo.SCADA_ADMIN_PASSWORD)

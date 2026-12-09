@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from app import security
 from app.api import router
+from app.deployment import deployment_issues
 from app.migration import import_legacy
 from app.observability import configure_observability
 from app.telemetry import TelemetryService
@@ -36,11 +37,9 @@ logger = logging.getLogger("equipment.http")
 
 @asynccontextmanager
 async def lifespan(app):
-    if os.getenv("APP_ENV") == "production":
-        if os.getenv("AUTH_MODE") != "oidc" or not security.authentication_is_configured():
-            raise RuntimeError("Production requires a configured OpenID Connect identity provider.")
-        if not os.getenv("DATABASE_URL", "").startswith(("postgresql://", "postgresql+psycopg://")):
-            raise RuntimeError("Production requires a PostgreSQL DATABASE_URL.")
+    issues = deployment_issues()
+    if issues:
+        raise RuntimeError("Invalid deployment configuration: " + "; ".join(f"{item.setting}: {item.message}" for item in issues))
     telemetry = await asyncio.to_thread(TelemetryService)
     app.state.telemetry = telemetry
     legacy = Path(os.getenv("SCADA_DB_FILE", Path(__file__).resolve().parent / "data" / "pump_monitor.sqlite3"))

@@ -1,5 +1,6 @@
 """Fleet API. Reads never advance the simulator or evaluate alarm rules."""
 import hmac
+import asyncio
 import json
 import os
 from typing import Annotated, Literal
@@ -11,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app import security
 from app.backup import export_backup, restore_backup, save_snapshot
+from app.deployment import usable_secret
 
 router = APIRouter()
 
@@ -105,7 +107,7 @@ def acknowledge(alarm_id: str, request: Request, user=Depends(security.operator_
 @router.post("/ingest")
 def ingest(body: Sample, request: Request, x_ingestion_key: Annotated[str | None, Header()] = None):
     expected = os.getenv("INGESTION_API_KEY", "")
-    if len(expected) < 32 or not x_ingestion_key or not hmac.compare_digest(expected, x_ingestion_key):
+    if not usable_secret(expected) or not x_ingestion_key or not hmac.compare_digest(expected, x_ingestion_key):
         raise HTTPException(401, "A configured ingestion credential is required.")
     try:
         return service(request).ingest(body.model_dump())
@@ -162,6 +164,6 @@ async def restore(request: Request, file: UploadFile, _user=Depends(security.adm
         document = json.loads(content)
         if not isinstance(document, dict):
             raise ValueError("Choose an equipment JSON backup.")
-        return restore_backup(service(request), document)
+        return await asyncio.to_thread(restore_backup, service(request), document)
     except (ValueError, TypeError, KeyError, SQLAlchemyError) as error:
         raise HTTPException(422, "Backup validation failed. The operational state was not replaced.") from error
