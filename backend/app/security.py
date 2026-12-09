@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
-import json
 import logging
 import os
 import secrets
 import time
+from functools import lru_cache
+import jwt
 from collections import defaultdict, deque
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-TOKEN_LIFETIME_SECONDS = 60 * 60 * 12
+TOKEN_LIFETIME_SECONDS = 60 * 60
 PASSWORD_ITERATIONS = 310_000
 bearer_scheme = HTTPBearer(auto_error=False)
 _login_attempts: dict[str, deque[float]] = defaultdict(deque)
@@ -31,6 +31,7 @@ def _configured_users() -> dict[str, dict[str, str]]:
     users: dict[str, dict[str, str]] = {}
     for username_key, password_key, role in (
         ("SCADA_ADMIN_USERNAME", "SCADA_ADMIN_PASSWORD", "admin"),
+        ("SCADA_OPERATOR_USERNAME", "SCADA_OPERATOR_PASSWORD", "operator"),
         ("SCADA_VIEWER_USERNAME", "SCADA_VIEWER_PASSWORD", "viewer"),
     ):
         username = os.getenv(username_key, "").strip()
@@ -41,6 +42,8 @@ def _configured_users() -> dict[str, dict[str, str]]:
 
 
 def authentication_is_configured() -> bool:
+    if os.getenv("AUTH_MODE", "local") == "oidc":
+        return all(os.getenv(key) for key in ("OIDC_ISSUER", "OIDC_AUDIENCE", "OIDC_JWKS_URL", "OIDC_CLIENT_ID")) and all(os.getenv(key, "").startswith("https://") for key in ("OIDC_ISSUER", "OIDC_JWKS_URL"))
     secret = os.getenv("SCADA_AUTH_SECRET", "")
     admin_username = os.getenv("SCADA_ADMIN_USERNAME", "").strip()
     admin_password = os.getenv("SCADA_ADMIN_PASSWORD", "")
@@ -68,28 +71,14 @@ def _password_digest(username: str, password: str) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
 
 
-def _encode(payload: dict[str, Any]) -> str:
-    return base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).rstrip(b"=").decode()
-
-
-def _decode(value: str) -> dict[str, Any]:
-    padded = value + "=" * (-len(value) % 4)
-    decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
-    result = json.loads(decoded)
-    if not isinstance(result, dict):
-        raise ValueError("Invalid token payload")
-    return result
-
-
 def issue_token(username: str, role: str) -> str:
     now = int(time.time())
-    payload = _encode({"sub": username, "role": role, "iat": now, "exp": now + TOKEN_LIFETIME_SECONDS})
-    signature = hmac.new(_auth_secret(), payload.encode("ascii"), hashlib.sha256).digest()
-    encoded_signature = base64.urlsafe_b64encode(signature).rstrip(b"=").decode()
-    return f"{payload}.{encoded_signature}"
+    return jwt.encode({"sub": username, "role": role, "iat": now, "exp": now + TOKEN_LIFETIME_SECONDS, "iss": "equipment-local", "aud": "equipment-api"}, _auth_secret(), algorithm="HS256")
 
 
 def login(username: str, password: str, client_key: str) -> dict[str, Any]:
+    if os.getenv("AUTH_MODE", "local") != "local":
+        raise HTTPException(status_code=403, detail="Use your organisation's sign-in provider.")
     now = time.monotonic()
     attempts = _login_attempts[client_key]
     while attempts and now - attempts[0] > 60:
@@ -133,14 +122,9 @@ def current_user(
         raise unauthorized
 
     try:
-        payload_part, signature_part = credentials.credentials.split(".", 1)
-        expected = hmac.new(_auth_secret(), payload_part.encode("ascii"), hashlib.sha256).digest()
-        provided = base64.urlsafe_b64decode((signature_part + "=" * (-len(signature_part) % 4)).encode("ascii"))
-        if not hmac.compare_digest(expected, provided):
-            raise unauthorized
-        payload = _decode(payload_part)
-        if int(payload["exp"]) <= int(time.time()):
-            raise unauthorized
+        if os.getenv("AUTH_MODE", "local") == "oidc":
+            return oidc_user(credentials.credentials)
+        payload = jwt.decode(credentials.credentials, _auth_secret(), algorithms=["HS256"], issuer="equipment-local", audience="equipment-api", options={"require": ["exp", "iat", "sub"]})
         username = str(payload["sub"])
         role = str(payload["role"])
         configured_user = _configured_users().get(username)
@@ -157,6 +141,29 @@ def admin_user(user: dict[str, str] = Depends(current_user)) -> dict[str, str]:
     if user["role"] != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator access is required.")
     return user
+
+
+def operator_user(user: dict[str, str] = Depends(current_user)) -> dict[str, str]:
+    if user["role"] not in ("operator", "admin"):
+        raise HTTPException(status_code=403, detail="Operator access is required to acknowledge alarms.")
+    return user
+
+
+@lru_cache(maxsize=4)
+def jwks_client(url):
+    if not url.startswith("https://"):
+        raise ValueError("Identity provider keys must use HTTPS.")
+    return jwt.PyJWKClient(url, cache_keys=True, timeout=5)
+
+
+def oidc_user(token):
+    key = jwks_client(os.environ["OIDC_JWKS_URL"]).get_signing_key_from_jwt(token).key
+    payload = jwt.decode(token, key, algorithms=["RS256"], issuer=os.environ["OIDC_ISSUER"], audience=os.environ["OIDC_AUDIENCE"], options={"require": ["exp", "iat", "sub"]})
+    claims = payload.get(os.getenv("OIDC_ROLES_CLAIM", "roles"), [])
+    if not isinstance(claims, list):
+        claims = []
+    role = "admin" if "equipment-admin" in claims else "operator" if "equipment-operator" in claims else "viewer"
+    return {"username": str(payload["sub"]), "role": role}
 
 
 def client_address(request: Request) -> str:

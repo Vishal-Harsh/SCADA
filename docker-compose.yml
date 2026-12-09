@@ -1,4 +1,19 @@
 services:
+  database:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: equipment
+      POSTGRES_USER: equipment
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - equipment_database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U equipment -d equipment"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   backend:
     restart: unless-stopped
     build:
@@ -8,16 +23,37 @@ services:
     cap_drop:
       - ALL
     environment:
-      TELEMETRY_MODE: simulation
+      DATABASE_URL: postgresql+psycopg://equipment:${POSTGRES_PASSWORD}@database:5432/equipment
+      APP_ENV: ${APP_ENV:-development}
+      TELEMETRY_MODE: ${TELEMETRY_MODE:-simulation}
       SCADA_DB_FILE: /data/pump_monitor.sqlite3
+      OPERATIONAL_BACKUP_DIR: /data/operational-backups
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
       SCADA_AUTH_SECRET: ${SCADA_AUTH_SECRET:-}
       SCADA_ADMIN_USERNAME: ${SCADA_ADMIN_USERNAME:-}
       SCADA_ADMIN_PASSWORD: ${SCADA_ADMIN_PASSWORD:-}
+      SCADA_OPERATOR_USERNAME: ${SCADA_OPERATOR_USERNAME:-}
+      SCADA_OPERATOR_PASSWORD: ${SCADA_OPERATOR_PASSWORD:-}
       SCADA_VIEWER_USERNAME: ${SCADA_VIEWER_USERNAME:-}
       SCADA_VIEWER_PASSWORD: ${SCADA_VIEWER_PASSWORD:-}
       SCADA_BACKUP_RETENTION_COUNT: ${SCADA_BACKUP_RETENTION_COUNT:-14}
       SCADA_MAX_BACKUP_UPLOAD_BYTES: ${SCADA_MAX_BACKUP_UPLOAD_BYTES:-536870912}
+      AUTH_MODE: ${AUTH_MODE:-local}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_SCOPE: ${OIDC_SCOPE:-openid profile}
+      OIDC_ROLES_CLAIM: ${OIDC_ROLES_CLAIM:-roles}
+      INGESTION_API_KEY: ${INGESTION_API_KEY:-}
+      ALARM_WEBHOOK_URL: ${ALARM_WEBHOOK_URL:-}
+      ALARM_WEBHOOK_SECRET: ${ALARM_WEBHOOK_SECRET:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+    depends_on:
+      database:
+        condition: service_healthy
     ports:
       - "${API_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
     volumes:
@@ -55,3 +91,4 @@ services:
 
 volumes:
   pump_data:
+  equipment_database:

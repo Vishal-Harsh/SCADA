@@ -9,3 +9,6 @@
 *.sqlite3
 *.db
 .pytest_cache/
+.local/
+frontend/.audit.json
+backend/app/data/operational-backups/

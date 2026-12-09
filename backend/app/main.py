@@ -1,157 +1,111 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from app.controllers import sensor_controller
-from app import security
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+import asyncio
+import json
 import logging
 import os
+from pathlib import Path
 import time
 import uuid
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s %(message)s",
-)
-logger = logging.getLogger("pump_monitor.http")
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app import security
+from app.api import router
+from app.deployment import deployment_issues
+from app.migration import import_legacy
+from app.observability import configure_observability
+from app.telemetry import TelemetryService
+from app.worker import IngestionWorker
+
+
+class StructuredFormatter(logging.Formatter):
+    def format(self, record):
+        entry = {"level": record.levelname, "logger": record.name, "message": record.getMessage()}
+        if record.exc_info:
+            entry["exception"] = self.formatException(record.exc_info)
+        return json.dumps(entry)
+
+
+handler = logging.StreamHandler()
+handler.setFormatter(StructuredFormatter())
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), handlers=[handler], force=True)
+logger = logging.getLogger("equipment.http")
+
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
-    sensor_controller.start_ml_model_load()
-    yield
+async def lifespan(app):
+    issues = deployment_issues()
+    if issues:
+        raise RuntimeError("Invalid deployment configuration: " + "; ".join(f"{item.setting}: {item.message}" for item in issues))
+    telemetry = await asyncio.to_thread(TelemetryService)
+    app.state.telemetry = telemetry
+    legacy = Path(os.getenv("SCADA_DB_FILE", Path(__file__).resolve().parent / "data" / "pump_monitor.sqlite3"))
+    result = await asyncio.to_thread(import_legacy, telemetry, legacy)
+    logger.info("legacy_import %s", result)
+    worker = IngestionWorker(telemetry)
+    app.state.worker = worker
+    if os.getenv("INGESTION_WORKER_ENABLED", "true") == "true":
+        await asyncio.to_thread(worker.start)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(worker.stop)
+        telemetry.engine.dispose()
 
 
-app = FastAPI(
-    lifespan=lifespan,
-    title="Equipment Condition Monitor API",
-    description="Configuration-driven equipment telemetry, condition trends, threshold alarms, and advisory predictions.",
-    version="1.2.0"
-)
+app = FastAPI(title="Equipment Operations API", version="2.0.0", lifespan=lifespan,
+              description="Read-only equipment monitoring, validated ingestion and persistent alarm workflows.")
+origins = [origin.strip() for origin in os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",") if origin.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False,
+                   allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type", "X-Ingestion-Key"],
+                   expose_headers=["Content-Disposition", "X-Request-ID"])
+windows = defaultdict(deque)
 
-allowed_origins = [
-    origin.strip()
-    for origin in os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
-    if origin.strip()
-]
-
-# Enable CORS for Next.js frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Request-ID"],
-)
-
-# Per-process request guard for the single-container starter deployment.
-_request_windows: dict[str, deque[float]] = defaultdict(deque)
-_RATE_WINDOW_SECONDS = 60
-_RATE_LIMIT_PER_CLIENT = 600
 
 @app.middleware("http")
-async def operational_middleware(request, call_next):
+async def request_context(request, call_next):
     request_id = uuid.uuid4().hex
-    started = time.perf_counter()
+    started = time.monotonic()
     client = request.client.host if request.client else "unknown"
     if request.url.path.startswith("/api/"):
-        now = time.monotonic()
-        if request.url.path == "/api/upload":
-            rate_key, rate_limit = f"{client}:upload", 5
-        else:
-            rate_key, rate_limit = f"{client}:api", _RATE_LIMIT_PER_CLIENT
-        requests = _request_windows[rate_key]
-        while requests and now - requests[0] >= _RATE_WINDOW_SECONDS:
-            requests.popleft()
-        if len(requests) >= rate_limit:
-            return JSONResponse(
-                status_code=429,
-                content={"detail": "Request limit reached. Try again shortly.", "request_id": request_id},
-                headers={
-                    "X-Request-ID": request_id,
-                    "Retry-After": "60",
-                    "X-Content-Type-Options": "nosniff",
-                    "X-Frame-Options": "DENY",
-                    "Referrer-Policy": "strict-origin-when-cross-origin",
-                },
-            )
-        requests.append(now)
-        if len(_request_windows) > 5000:
-            for address, window in list(_request_windows.items()):
-                while window and now - window[0] >= _RATE_WINDOW_SECONDS:
-                    window.popleft()
-                if not window:
-                    _request_windows.pop(address, None)
+        window = windows[client]
+        while window and started - window[0] >= 60:
+            window.popleft()
+        if len(window) >= 600:
+            return JSONResponse({"detail": "Request limit reached. Try again shortly."}, status_code=429, headers={"Retry-After": "60", "X-Request-ID": request_id})
+        window.append(started)
+        if len(windows) > 5000:
+            for address, entries in list(windows.items()):
+                if not entries or started - entries[-1] >= 60:
+                    windows.pop(address, None)
     try:
         response = await call_next(request)
     except Exception:
-        logger.exception("request_failed request_id=%s method=%s path=%s", request_id, request.method, request.url.path)
-        raise
-    response.headers["X-Request-ID"] = request_id
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    if request.url.path in {"/api/auth/login", "/api/admin/backup", "/api/admin/restore"}:
-        response.headers["Cache-Control"] = "no-store"
-    logger.info(
-        "request_complete request_id=%s method=%s path=%s status=%s duration_ms=%.1f client=%s",
-        request_id,
-        request.method,
-        request.url.path,
-        response.status_code,
-        (time.perf_counter() - started) * 1000,
-        client,
-    )
+        logger.exception("request_failed request_id=%s", request_id)
+        response = JSONResponse({"detail": "The operation failed. Use the request ID to locate the server log.", "request_id": request_id}, status_code=500)
+    response.headers.update({"X-Request-ID": request_id, "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "strict-origin-when-cross-origin", "Cache-Control": "no-store"})
+    logger.info("request_complete request_id=%s method=%s path=%s status=%s duration_ms=%.1f", request_id, request.method, request.url.path, response.status_code, (time.monotonic() - started) * 1000)
     return response
 
-# Include the API router
-app.include_router(sensor_controller.router, prefix="/api")
-data_service = sensor_controller.data_service
+
+app.include_router(router, prefix="/api")
+configure_observability(app)
+
 
 @app.get("/")
-def read_root():
-    return {
-        "status": "Online",
-        "description": "Equipment monitoring API using simulated telemetry unless connected to an approved read-only data source.",
-        "endpoints": {
-            "docs": "/docs",
-            "current_telemetry": "/api/sensors/current",
-            "historical_telemetry": "/api/sensors/history",
-            "dashboard_analytics": "/api/analytics",
-            "alerts": "/api/alerts",
-            "ml_prediction": "/api/predict"
-        }
-    }
+def root():
+    return {"application": "Equipment Operations", "version": "2.0.0", "docs": "/docs"}
+
 
 @app.get("/health")
-def health_check():
-    dataset = data_service.get_health()
-    model_state = sensor_controller.get_ml_status()
-    authentication_configured = security.authentication_is_configured()
-    ready = (
-        dataset["dataset_loaded"]
-        and dataset["database_integrity"]
-        and dataset["backup_storage_ready"]
-        and authentication_configured
-    )
-    return JSONResponse(
-        status_code=200 if ready else 503,
-        content={
-            "status": "ok" if ready else "degraded",
-            "mode": os.getenv("TELEMETRY_MODE", "simulation"),
-            "dataset": dataset,
-            "model_ready": model_state == "ready",
-            "model_state": model_state,
-            "authentication_configured": authentication_configured,
-        },
-    )
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(
-        "app.main:app",
-        host=os.getenv("HOST", "0.0.0.0"),
-        port=int(os.getenv("PORT", "8000")),
-        reload=os.getenv("RELOAD", "false").lower() == "true",
-    )
+def health():
+    try:
+        status = app.state.telemetry.health()
+        ready = status["worker"] == "running" and security.authentication_is_configured()
+        return JSONResponse({"status": "ok" if ready else "degraded", **status}, status_code=200 if ready else 503)
+    except Exception:
+        logger.exception("health_check_failed")
+        return JSONResponse({"status": "unavailable"}, status_code=503)
