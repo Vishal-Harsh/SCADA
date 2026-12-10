@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
+import sys
 from pathlib import Path
 import time
 import uuid
@@ -14,9 +16,10 @@ from fastapi.responses import JSONResponse
 
 from app import security
 from app.api import router
-from app.deployment import deployment_issues
+from app.deployment import deployment_issues, usable_secret
 from app.migration import import_legacy
 from app.observability import configure_observability
+from app.readings_generator import DEMO_ASSET
 from app.telemetry import TelemetryService
 from app.worker import IngestionWorker
 
@@ -35,6 +38,43 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), handlers=[handler], fo
 logger = logging.getLogger("equipment.http")
 
 
+def start_hosted_pump_demo(telemetry):
+    if os.getenv("HOSTED_PUMP_DEMO") != "true":
+        return None
+    if os.getenv("TELEMETRY_MODE", "simulation") != "simulation":
+        logger.warning("hosted_pump_demo_disabled: telemetry mode must be simulation")
+        return None
+    if not usable_secret(os.getenv("INGESTION_API_KEY", "")):
+        logger.error("hosted_pump_demo_disabled: ingestion key is missing or invalid")
+        return None
+    try:
+        telemetry.add_asset(DEMO_ASSET, "hosted-pump-demo")
+    except ValueError:
+        with telemetry.read_transaction() as connection:
+            existing = telemetry._asset(connection, DEMO_ASSET["id"])
+        if any(existing.get(key) != value for key, value in DEMO_ASSET.items()):
+            logger.error("hosted_pump_demo_disabled: demo machine ID already belongs to a different asset")
+            return None
+    return subprocess.Popen(
+        [sys.executable, "-m", "app.readings_generator", "hosted-demo"],
+        env={key: os.environ[key] for key in (
+            "HOSTED_PUMP_DEMO", "TELEMETRY_MODE", "PORT", "INGESTION_API_KEY",
+            "PATH", "PYTHONPATH", "SYSTEMROOT", "WINDIR",
+        ) if key in os.environ},
+    )
+
+
+def stop_hosted_pump_demo(process):
+    if process is None or process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
 @asynccontextmanager
 async def lifespan(app):
     issues = deployment_issues()
@@ -49,9 +89,12 @@ async def lifespan(app):
     app.state.worker = worker
     if os.getenv("INGESTION_WORKER_ENABLED", "true") == "true":
         await asyncio.to_thread(worker.start)
+    demo_process = None
     try:
+        demo_process = await asyncio.to_thread(start_hosted_pump_demo, telemetry)
         yield
     finally:
+        await asyncio.to_thread(stop_hosted_pump_demo, demo_process)
         await asyncio.to_thread(worker.stop)
         telemetry.engine.dispose()
 

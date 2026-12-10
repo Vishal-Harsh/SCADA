@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from unittest.mock import Mock
 from urllib.error import URLError
 
-from generator import PumpGenerator, ScadaClient, map_reading, validate_mapping
+from backend.app.readings_generator import PumpGenerator, ScadaClient, map_reading, validate_mapping
 
 
 class GeneratorTests(unittest.TestCase):

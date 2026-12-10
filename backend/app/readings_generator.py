@@ -186,13 +186,14 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     demo = modes.add_parser("simulate", help="Send fictional readings to local SCADA")
     demo.add_argument("--settings", type=Path,
-                      default=Path(__file__).resolve().parents[1] / ".local" / "demo-settings.json")
+                      default=Path(__file__).resolve().parents[2] / ".local" / "demo-settings.json")
     demo.add_argument("--register", action="store_true", help="Add the dedicated local demo pump")
     demo.add_argument("--once", action="store_true")
     demo.add_argument("--scenario", choices=("normal", "high-temperature", "exercise"), default="normal")
     gateway = modes.add_parser("gateway", help="Publish mapped machine readings from JSON lines on stdin")
     gateway.add_argument("--mapping", type=Path, required=True)
     gateway.add_argument("--api", required=True, help="SCADA base URL (HTTPS for remote servers)")
+    modes.add_parser("hosted-demo", help="Run the hosted demo against the co-located backend")
     args = parser.parse_args()
 
     try:
@@ -205,6 +206,12 @@ def main():
             if args.register:
                 client.register_demo(settings)
             simulate(client, args.scenario, args.once)
+        elif args.mode == "hosted-demo":
+            if os.getenv("HOSTED_PUMP_DEMO") != "true" or os.getenv("TELEMETRY_MODE", "simulation") != "simulation":
+                parser.error("The hosted pump demo requires HOSTED_PUMP_DEMO=true and simulation mode.")
+            key = os.environ["INGESTION_API_KEY"]
+            port = int(os.getenv("PORT", "8000"))
+            run_hosted_demo(ScadaClient(f"http://127.0.0.1:{port}", key))
         else:
             url = urlsplit(args.api)
             if args.api.rstrip("/") != LOCAL_API and (
@@ -237,6 +244,26 @@ def main():
         print(f"Readings stopped: {error}", file=sys.stderr)
         return 1
     return 0
+
+
+def run_hosted_demo(client):
+    pump = PumpGenerator()
+    while True:
+        # Render can briefly overlap releases. Use the same time, ID and
+        # values for every publisher within the same five-second interval.
+        interval = int(time.time()) // 5
+        pump.sequence = interval % 10000
+        sample = pump.sample("normal")
+        sample["sample_id"] = f"hosted-demo-{interval}"
+        sample["measured_at"] = datetime.fromtimestamp(interval * 5, timezone.utc).isoformat()
+        try:
+            publish(client, sample, "normal")
+        except HTTPError as error:
+            error.close()
+            print(f"Hosted pump demo received HTTP {error.code}; retrying on the next interval.", file=sys.stderr, flush=True)
+        except (URLError, TimeoutError, ConnectionError):
+            print("Waiting for the co-located SCADA API.", file=sys.stderr, flush=True)
+        time.sleep(max(0.05, 5 - time.time() % 5))
 
 
 if __name__ == "__main__":
