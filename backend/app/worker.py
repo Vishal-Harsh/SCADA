@@ -108,7 +108,7 @@ class IngestionWorker:
         service.check_freshness()
         if os.getenv("TELEMETRY_MODE", "simulation") == "simulation":
             with service.read_transaction() as connection:
-                machine_ids = connection.execute(select(db.assets.c.id)).scalars().all()
+                machine_ids = connection.execute(service.monitored_assets().with_only_columns(db.assets.c.id)).scalars().all()
             for machine_id in machine_ids:
                 if not self._produce_sample(machine_id):
                     return
@@ -131,7 +131,13 @@ class IngestionWorker:
             raise ValueError("Alarm webhooks require an HTTPS receiver and a configured signing secret.")
         now = timestamp(self.service.clock())
         with self.service.read_transaction() as connection:
-            pending = [dict(row) for row in connection.execute(select(db.outbox).where(db.outbox.c.delivered_at.is_(None), db.outbox.c.next_attempt_at <= now, db.outbox.c.attempts < 8).order_by(db.outbox.c.next_attempt_at, db.outbox.c.id).limit(5)).mappings()]
+            due = select(db.outbox).where(
+                db.outbox.c.delivered_at.is_(None),
+                db.outbox.c.next_attempt_at <= now,
+                db.outbox.c.attempts < 8,
+                self.service.monitored_notifications(),
+            ).order_by(db.outbox.c.next_attempt_at, db.outbox.c.id).limit(5)
+            pending = [dict(row) for row in connection.execute(due).mappings()]
         for event in pending:
             if enforce_lease and not self._claim("notification_lease"):
                 return

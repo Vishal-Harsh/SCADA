@@ -82,6 +82,57 @@ class TelemetryFixture:
 
 
 class TelemetryTests(TelemetryFixture, unittest.TestCase):
+    def test_single_demo_mode_hides_builtin_assets_without_losing_saved_data(self):
+        old_alarm = self.temperature_alarm()
+        self.service.add_asset({"id": "PUMP_DEMO_01", "name": "External Demo Pump", "profile": "pump",
+                                "equipment_name": "Demo pump", "location": "Test bench",
+                                "data_source": "simulated-external-pump"}, "admin")
+        before = export_backup(self.service)["payload"]["tables"]
+
+        with patch.dict(os.environ, {"SCADA_HIDE_BUILTIN_DEMOS": "true"}):
+            self.service = TelemetryService(self.service.engine, clock=self.clock)
+            fleet = self.service.snapshot()
+            self.assertEqual([machine["id"] for machine in fleet["machines"]], ["PUMP_DEMO_01"])
+            self.assertEqual(fleet["alarms"], [])
+            self.assertEqual(fleet["active_alarm_count"], 0)
+            with self.assertRaises(ValueError):
+                self.service.history("MC_03", "Temperature")
+            with self.assertRaises(ValueError):
+                self.service.ingest(self.sample(temperature=92))
+            sent = []
+            IngestionWorker(self.service).deliver_notifications(sender=sent.append)
+            self.assertEqual(sent, [])
+            self.clock.advance(400)
+            IngestionWorker(self.service).tick()
+            accepted = self.service.ingest(self.sample(machine="PUMP_DEMO_01", source="simulated-external-pump"))
+            self.assertEqual(accepted["status"], "accepted")
+            self.service.add_asset({"id": "MACHINE_SITE_01", "name": "Customer machine", "profile": "motor",
+                                    "equipment_name": "Site equipment", "location": "Workshop",
+                                    "data_source": "site-gateway"}, "admin")
+            live = self.service.snapshot()
+            self.assertEqual({machine["id"] for machine in live["machines"]}, {"PUMP_DEMO_01", "MACHINE_SITE_01"})
+            self.assertEqual(next(machine for machine in live["machines"] if machine["id"] == "PUMP_DEMO_01")["freshness"], "reporting")
+            saved = export_backup(self.service)["payload"]["tables"]
+            self.assertEqual(
+                {sample["id"]: sample for sample in saved["telemetry_samples"] if sample["source"] == "simulator"},
+                {sample["id"]: sample for sample in before["telemetry_samples"]},
+            )
+            self.assertEqual([alarm["id"] for alarm in saved["equipment_alarms"] if alarm["machine_id"] != "PUMP_DEMO_01"],
+                             [old_alarm["id"]])
+
+    def test_single_demo_mode_skips_builtin_seed_assets_in_a_new_database(self):
+        with patch.dict(os.environ, {"SCADA_HIDE_BUILTIN_DEMOS": "true"}):
+            engine = db.database_engine(f"sqlite:///{Path(self.temporary.name, 'new.sqlite3').as_posix()}")
+            try:
+                standalone = TelemetryService(engine, clock=self.clock)
+                self.assertEqual(export_backup(standalone)["payload"]["tables"]["assets"], [])
+                standalone.add_asset({"id": "MC_01", "name": "Workshop drive", "profile": "motor",
+                                      "equipment_name": "Drive motor", "location": "Workshop",
+                                      "data_source": "site-gateway"}, "admin")
+                self.assertEqual([machine["id"] for machine in standalone.snapshot()["machines"]], ["MC_01"])
+            finally:
+                engine.dispose()
+
     def test_alarm_acknowledgement_and_restart_recovery(self):
         alarm = self.temperature_alarm()
         self.service.acknowledge(alarm["id"], "operator-7")

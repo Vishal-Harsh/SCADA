@@ -35,4 +35,6 @@ The collector can pipe its output directly using the same format. This adapter d
 
 Set `HOSTED_PUMP_DEMO=true` on the existing backend in simulation mode. The API registers the dedicated demo pump and starts a separate publisher process in the same container. The process sends only normal demo readings to the loopback ingestion endpoint and uses the backend's existing ingestion key. The Vercel fleet already lists machines returned by that API.
 
+Set `SCADA_HIDE_BUILTIN_DEMOS=true` for the one-machine prototype. This omits the six built-in simulators from monitoring, history selection and alarms. Their saved records remain in backups. The external demo and machines added by an administrator remain visible. Set the flag to `false` and redeploy to show the built-in defaults again.
+
 The publisher runs while the backend is awake. After the host sleeps, the next dashboard visit can take time to wake the backend and receive fresh readings. Setting `HOSTED_PUMP_DEMO=false` stops publication on the next deployment. Previous readings and the pump record stay in the database.

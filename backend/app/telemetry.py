@@ -4,13 +4,16 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
+import os
 import threading
 import uuid
 
-from sqlalchemy import and_, func, select, text
+from sqlalchemy import and_, func, select, text, true
 
 from app import storage as db
 from app.equipment import get_equipment_configuration
+
+BUILTIN_DEMO_IDS = ("MC_01", "MC_02", "MC_03", "MC_04", "MC_05", "MT_01")
 
 
 def utcnow():
@@ -61,6 +64,7 @@ class TelemetryService:
         self.configuration = configuration or get_equipment_configuration()
         self.clock = clock
         self.lock = threading.RLock()
+        self.hide_builtin_demos = os.getenv("SCADA_HIDE_BUILTIN_DEMOS", "false").lower() == "true"
         if not initialize:
             return
         db.migrate(self.engine)
@@ -68,6 +72,8 @@ class TelemetryService:
             if self.engine.dialect.name == "postgresql":
                 connection.execute(text("SELECT pg_advisory_xact_lock(7081241)"))
             for asset in self.configuration["machines"]:
+                if self.hide_builtin_demos and asset["id"] in BUILTIN_DEMO_IDS and asset["data_source"] == "simulator":
+                    continue
                 if connection.execute(select(db.assets).where(db.assets.c.id == asset["id"])).first() is None:
                     self._insert_asset(connection, asset)
             if connection.execute(select(db.state).where(db.state.c.key == "monitoring_started_at")).first() is None:
@@ -115,13 +121,28 @@ class TelemetryService:
 
     def add_asset(self, asset, actor):
         with self.transaction() as connection:
+            if self.hide_builtin_demos and asset["id"] in BUILTIN_DEMO_IDS and asset["data_source"] == "simulator":
+                raise ValueError("This built-in simulator ID is hidden. Choose a new machine ID.")
             if connection.execute(select(db.assets).where(db.assets.c.id == asset["id"])).first():
                 raise ValueError("That machine ID already exists.")
             self._insert_asset(connection, asset)
             connection.execute(db.transitions.insert().values(id=new_id(), alarm_id="configuration", kind="ASSET_ADDED", occurred_at=timestamp(self.clock()), actor=actor, details=json.dumps(asset)))
 
+    def monitored_assets(self):
+        query = select(db.assets)
+        if self.hide_builtin_demos:
+            builtin = and_(db.assets.c.id.in_(BUILTIN_DEMO_IDS),
+                           db.assets.c.configuration["data_source"].as_string() == "simulator")
+            query = query.where(~builtin)
+        return query
+
+    def monitored_machine_filter(self, column):
+        if not self.hide_builtin_demos:
+            return true()
+        return column.in_(self.monitored_assets().with_only_columns(db.assets.c.id))
+
     def _asset(self, connection, machine_id, lock=False):
-        query = select(db.assets).where(db.assets.c.id == machine_id)
+        query = self.monitored_assets().where(db.assets.c.id == machine_id)
         if lock and self.engine.dialect.name == "postgresql":
             query = query.with_for_update()
         row = connection.execute(query).mappings().first()
@@ -263,7 +284,7 @@ class TelemetryService:
         now = timestamp(self.clock())
         with self.transaction() as connection:
             started = connection.execute(select(db.state.c.value).where(db.state.c.key == "monitoring_started_at")).scalar_one()
-            for stored_asset in connection.execute(select(db.assets)).mappings().all():
+            for stored_asset in connection.execute(self.monitored_assets()).mappings().all():
                 asset = self._asset(connection, stored_asset["id"], lock=True)
                 profile = self.configuration["profiles"][asset["profile"]]
                 rows = {row["metric"]: row for row in connection.execute(select(db.latest).where(db.latest.c.machine_id == asset["id"])).mappings()}
@@ -292,6 +313,8 @@ class TelemetryService:
                 raise ValueError("The alarm is already acknowledged, cleared, or does not exist.")
             if alarm["rule_id"].startswith("legacy-"):
                 raise ValueError("Imported events are preserved historical records, not current equipment incidents.")
+            if self.hide_builtin_demos:
+                self._asset(connection, alarm["machine_id"])
             now = timestamp(self.clock())
             connection.execute(db.alarms.update().where(db.alarms.c.id == alarm_id).values(acknowledged_at=now, acknowledged_by=actor))
             self._transition(connection, alarm_id, "ACKNOWLEDGED", now, "Operator acknowledged this event.", actor)
@@ -307,10 +330,11 @@ class TelemetryService:
     def snapshot(self):
         now = timestamp(self.clock())
         with self.read_transaction() as connection:
-            asset_rows = connection.execute(select(db.assets)).mappings().all()
+            asset_rows = connection.execute(self.monitored_assets()).mappings().all()
             latest_rows = connection.execute(select(db.latest)).mappings().all()
-            events = connection.execute(select(db.alarms).order_by(db.alarms.c.raised_at.desc()).limit(500)).mappings().all()
-            active_rows = connection.execute(select(db.alarms).where(db.alarms.c.cleared_at.is_(None), ~db.alarms.c.rule_id.like("legacy-%"))).mappings().all()
+            alarms_query = select(db.alarms).where(self.monitored_machine_filter(db.alarms.c.machine_id))
+            events = connection.execute(alarms_query.order_by(db.alarms.c.raised_at.desc()).limit(500)).mappings().all()
+            active_rows = connection.execute(alarms_query.where(db.alarms.c.cleared_at.is_(None), ~db.alarms.c.rule_id.like("legacy-%"))).mappings().all()
             controls = {r["machine_id"]: dict(r) for r in connection.execute(select(db.controls)).mappings()}
             result = []
             for row in asset_rows:
@@ -322,7 +346,8 @@ class TelemetryService:
                 freshness = "awaiting" if not metrics else "stale" if not complete or max(ages, default=0) >= profile["stale_after_seconds"] else "reporting"
                 active = [dict(r) for r in active_rows if r["machine_id"] == asset["id"]]
                 result.append({**asset, "profile_label": profile["label"], "metrics": metrics, "freshness": freshness, "last_measured_at": max((r["measured_at"] for r in metrics.values()), default=None), "active_alarms": len(active), "severity": "CRITICAL" if any(a["severity"] == "CRITICAL" for a in active) else "WARNING" if active else None, "simulation": controls.get(asset["id"])})
-            return {"site": self.configuration["site"], "profiles": self.configuration["profiles"], "metric_definitions": self.configuration["metrics"], "machines": result, "alarms": [self.serialize_alarm(dict(a)) for a in events], "active_alarm_count": len(active_rows), "server_time": now}
+            site = {"name": "Equipment monitoring", "description": ""} if self.hide_builtin_demos else self.configuration["site"]
+            return {"site": site, "profiles": self.configuration["profiles"], "metric_definitions": self.configuration["metrics"], "machines": result, "alarms": [self.serialize_alarm(dict(a)) for a in events], "active_alarm_count": len(active_rows), "server_time": now}
 
     @staticmethod
     def serialize_alarm(alarm):
@@ -345,7 +370,11 @@ class TelemetryService:
         with self.engine.connect() as connection:
             connection.execute(text("SELECT 1"))
             heartbeat = connection.execute(select(db.state.c.value).where(db.state.c.key == "worker_heartbeat")).scalar_one_or_none()
-            queued = connection.execute(select(func.count()).select_from(db.outbox).where(db.outbox.c.delivered_at.is_(None))).scalar_one()
-            failed = connection.execute(select(func.count()).select_from(db.outbox).where(db.outbox.c.delivered_at.is_(None), db.outbox.c.attempts >= 8)).scalar_one()
+            pending = select(func.count()).select_from(db.outbox).where(db.outbox.c.delivered_at.is_(None), self.monitored_notifications())
+            queued = connection.execute(pending).scalar_one()
+            failed = connection.execute(pending.where(db.outbox.c.attempts >= 8)).scalar_one()
         age = (self.clock() - datetime.fromisoformat(heartbeat)).total_seconds() if heartbeat else None
         return {"database": self.engine.dialect.name, "worker": "running" if age is not None and age < 15 else "stopped", "notification_queue": queued, "notification_dead_letters": failed}
+
+    def monitored_notifications(self):
+        return self.monitored_machine_filter(db.outbox.c.payload["alarm"]["machine_id"].as_string())

@@ -21,11 +21,14 @@ export function FleetView({
   select: (id: string) => void;
   openAlarms: () => void;
 }) {
-  const machines = fleet.machines.filter((machine) =>
-    `${machine.name} ${machine.equipment_name} ${machine.location}`
-      .toLowerCase()
-      .includes(search.toLowerCase()),
-  );
+  const showSearch = fleet.machines.length > 1;
+  const machines = showSearch
+    ? fleet.machines.filter((machine) =>
+        `${machine.name} ${machine.equipment_name} ${machine.location}`
+          .toLowerCase()
+          .includes(search.toLowerCase()),
+      )
+    : fleet.machines;
   const reporting = fleet.machines.filter(
     (machine) => machine.freshness === "reporting",
   ).length;
@@ -42,15 +45,17 @@ export function FleetView({
             Select a machine for its identity, readings and operating limits.
           </p>
         </div>
-        <label className="search-field">
-          <Search size={17} />
-          <span className="sr-only">Find a machine</span>
-          <input
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Find a machine…"
-          />
-        </label>
+        {showSearch && (
+          <label className="search-field">
+            <Search size={17} />
+            <span className="sr-only">Find a machine</span>
+            <input
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Find a machine…"
+            />
+          </label>
+        )}
       </div>
       <div className="fleet-summary">
         <span>
@@ -65,8 +70,11 @@ export function FleetView({
           <ArrowUpRight size={14} />
         </button>
         <span className="muted">
-          {fleet.machines.every(
-            (machine) => machine.data_source === "simulator",
+          {fleet.machines.length > 0 &&
+          fleet.machines.every((machine) =>
+            ["simulator", "simulated-external-pump"].includes(
+              machine.data_source,
+            ),
           )
             ? "Simulated equipment"
             : "Configured data sources"}
@@ -85,10 +93,14 @@ export function FleetView({
       </div>
       {!machines.length && (
         <div className="empty-state">
-          No machines match “{search}”. Try an asset ID or equipment name.
+          {showSearch
+            ? `No machines match “${search}”. Try an asset ID or equipment name.`
+            : "No machines have been added yet."}
         </div>
       )}
-      <p className="demo-caption">{fleet.site.description}</p>
+      {fleet.site.description && (
+        <p className="demo-caption">{fleet.site.description}</p>
+      )}
     </>
   );
 }
