@@ -59,6 +59,18 @@ class ApiTests(unittest.TestCase):
         with patch.dict(os.environ, {"TELEMETRY_MODE": "live"}):
             self.assertEqual(self.client.post("/api/machines/MC_03/simulation", json={"paused": False, "scenario": "high_temperature"}, headers=self.headers("admin")).status_code, 403)
 
+    def test_admin_only_sign_in_blocks_non_admin_dashboard_reads_and_preserves_ingestion(self):
+        credentials = {"Authorization": "Bearer test-oidc-token"}
+        with patch.dict(os.environ, {"AUTH_MODE": "oidc", "OIDC_ADMIN_ONLY": "true"}):
+            for role, expected in (("viewer", 403), ("operator", 403), ("admin", 200)):
+                with self.subTest(role=role), patch.object(security, "oidc_user", return_value={"username": role, "role": role}):
+                    for path in ("/api/auth/me", "/api/fleet", "/api/machines/MC_01/history?metric=Temperature"):
+                        self.assertEqual(self.client.get(path, headers=credentials).status_code, expected)
+            sample = {"machine_id": "MC_01", "sample_id": "admin-only-ingest", "source": "simulator",
+                      "measured_at": timestamp(self.clock()), "metrics": {"Temperature": {"value": 59, "unit": "°C"}}}
+            headers = {"X-Ingestion-Key": os.environ["INGESTION_API_KEY"]}
+            self.assertEqual(self.client.post("/api/ingest", json=sample, headers=headers).status_code, 200)
+
     def test_add_motor_through_configuration(self):
         body = {"id": "MT_02", "name": "Motor 2", "profile": "motor", "equipment_name": "Auxiliary drive motor", "location": "Pump room"}
         self.assertEqual(self.client.post("/api/machines", json=body, headers=self.headers("admin")).status_code, 200)

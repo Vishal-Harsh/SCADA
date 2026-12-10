@@ -122,10 +122,11 @@ export default function OperationsDashboard() {
               </button>
             </form>
           )}
-          <p className="signin-caption">
-            Local demo accounts are configured by your administrator.
-            Demonstration equipment uses simulated readings.
-          </p>
+          {operations.auth?.mode === "local" && (
+            <p className="signin-caption">
+              Local demo accounts are configured by your administrator.
+            </p>
+          )}
         </section>
       </main>
     );

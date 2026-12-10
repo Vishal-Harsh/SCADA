@@ -123,7 +123,10 @@ def current_user(
 
     try:
         if os.getenv("AUTH_MODE", "local") == "oidc":
-            return oidc_user(credentials.credentials)
+            user = oidc_user(credentials.credentials)
+            if os.getenv("OIDC_ADMIN_ONLY", "false").lower() == "true" and user["role"] != "admin":
+                raise HTTPException(status_code=403, detail="Administrator access is required.")
+            return user
         payload = jwt.decode(credentials.credentials, _auth_secret(), algorithms=["HS256"], issuer="equipment-local", audience="equipment-api", options={"require": ["exp", "iat", "sub"]})
         username = str(payload["sub"])
         role = str(payload["role"])

@@ -70,9 +70,14 @@ export function useOperations() {
             headers: { Authorization: `Bearer ${token}` },
             signal: AbortSignal.timeout(10000),
           });
-          if (me.ok && !cancelled)
+          if (cancelled) return;
+          if (me.ok) {
             setSession({ ...(await me.json()), access_token: token });
-          else window.sessionStorage.removeItem("equipment-session");
+          } else {
+            window.sessionStorage.removeItem("equipment-session");
+            if (me.status === 403)
+              setError("Administrator access is required.");
+          }
         }
       } catch (exception) {
         if (!cancelled)
@@ -113,6 +118,13 @@ export function useOperations() {
         setSession(null);
         setFleet(null);
         throw new Error("Your session expired. Please sign in again.");
+      }
+      if (response.status === 403 && path === "/api/fleet") {
+        window.sessionStorage.removeItem("equipment-session");
+        setSession(null);
+        setFleet(null);
+        setError("Administrator access is required.");
+        throw new Error("Administrator access is required.");
       }
       const body = await response.json();
       if (!response.ok)
