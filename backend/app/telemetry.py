@@ -450,7 +450,13 @@ class TelemetryService:
 
     def alarm_history(self, alarm_id):
         with self.engine.connect() as connection:
-            return [dict(row) for row in connection.execute(select(db.transitions).where(db.transitions.c.alarm_id == alarm_id).order_by(db.transitions.c.occurred_at)).mappings()]
+            history = select(db.transitions).join(
+                db.alarms, db.alarms.c.id == db.transitions.c.alarm_id,
+            ).where(
+                db.alarms.c.id == alarm_id,
+                self.monitored_machine_filter(db.alarms.c.machine_id),
+            ).order_by(db.transitions.c.occurred_at)
+            return [dict(row) for row in connection.execute(history).mappings()]
 
     def health(self):
         with self.engine.connect() as connection:

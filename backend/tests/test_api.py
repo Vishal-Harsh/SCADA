@@ -11,6 +11,7 @@ from app.main import app
 from test_telemetry import Clock
 from app.telemetry import timestamp
 from app.maintenance import restore_drill
+from app.monitoring import monitoring_audit_key
 from app.worker import IngestionWorker
 
 
@@ -147,6 +148,11 @@ class ApiTests(unittest.TestCase):
         audit = self.client.get(path + "/history", headers=admin).json()
         self.assertEqual([(row["revision"], row["actor"]) for row in audit], [(2, "admin"), (1, "admin")])
         self.assertEqual(audit[0]["before"]["measurements"][0]["alarm"]["critical"], 1200)
+        viewer = self.headers("viewer")
+        self.assertEqual(self.client.get(path + "/history", headers=viewer).status_code, 403)
+        self.assertEqual(self.client.get(
+            f"/api/alarms/{monitoring_audit_key(machine['id'])}/history", headers=viewer
+        ).json(), [])
         ingest = {"X-Ingestion-Key": os.environ["INGESTION_API_KEY"]}
         body = self.custom_machine(source="workshop-gateway")
         sample = {"machine_id": body["id"], "source": body["data_source"], "sample_id": "reading-1",
