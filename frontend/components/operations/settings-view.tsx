@@ -2,8 +2,14 @@
 import { useEffect, useState } from "react";
 import { Download, Plus, Upload } from "lucide-react";
 import { API_URL } from "@/lib/use-operations";
-import type { ApiRequest, Fleet, Session } from "@/lib/operations-types";
+import type {
+  ApiRequest,
+  Fleet,
+  Machine,
+  Session,
+} from "@/lib/operations-types";
 import { Modal } from "./machine-detail";
+import { MachineEditor } from "./machine-editor";
 
 type Action = (path: string, options?: RequestInit) => Promise<boolean>;
 type Status = {
@@ -34,7 +40,7 @@ export function SettingsView({
   setError: (error: string) => void;
 }) {
   const [status, setStatus] = useState<Status | null>(null);
-  const [add, setAdd] = useState(false);
+  const [editor, setEditor] = useState<Machine | "new" | null>(null);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [downloading, setDownloading] = useState(false);
   useEffect(() => {
@@ -52,6 +58,10 @@ export function SettingsView({
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  const customMachines = fleet.machines.filter((machine) => machine.monitoring);
+  const simulatedMachines = fleet.machines.filter(
+    (machine) => machine.data_source === "simulator",
+  );
 
   async function download() {
     setDownloading(true);
@@ -91,7 +101,7 @@ export function SettingsView({
           className="button button-primary"
           onClick={() => {
             setError("");
-            setAdd(true);
+            setEditor("new");
           }}
         >
           <Plus size={16} />
@@ -103,6 +113,37 @@ export function SettingsView({
           {status.notification_dead_letters} notification events exhausted their
           delivery retries. Review the receiver and server logs.
         </p>
+      )}
+      {customMachines.length > 0 && (
+        <section className="panel">
+          <div className="panel-heading">
+            <h2>Machine configuration</h2>
+          </div>
+          <div className="simulation-list">
+            {customMachines.map((machine) => (
+              <div key={machine.id}>
+                <div>
+                  <strong>{machine.name}</strong>
+                  <p className="muted">
+                    {machine.monitoring?.measurements.length} measurements ·{" "}
+                    {machine.id}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setError("");
+                    setEditor(machine);
+                  }}
+                >
+                  Edit measurements
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
       <section className="panel">
         <div className="panel-heading">
@@ -181,7 +222,7 @@ export function SettingsView({
           made before a restore. Hosting backups must be configured separately.
         </p>
       </section>
-      {status?.mode === "simulation" && (
+      {status?.mode === "simulation" && simulatedMachines.length > 0 && (
         <section className="panel">
           <div className="panel-heading">
             <div>
@@ -193,72 +234,84 @@ export function SettingsView({
             </div>
           </div>
           <div className="simulation-list">
-            {fleet.machines
-              .filter((machine) => machine.data_source === "simulator")
-              .map((machine) => (
-                <div key={machine.id}>
-                  <div>
-                    <strong>{machine.name}</strong>
-                    <p className="muted">{machine.equipment_name}</p>
-                  </div>
-                  <div className="simulation-controls">
-                    <label>
-                      <span className="sr-only">
-                        Scenario for {machine.name}
-                      </span>
-                      <select
-                        value={machine.simulation?.scenario || "normal"}
-                        disabled={busy}
-                        onChange={(event) =>
-                          void action(
-                            `/api/machines/${machine.id}/simulation`,
-                            post({
-                              paused: machine.simulation?.paused || false,
-                              scenario: event.target.value,
-                            }),
-                          )
-                        }
-                      >
-                        <option value="normal">Normal readings</option>
-                        <option value="high_temperature">
-                          High temperature
-                        </option>
-                      </select>
-                    </label>
-                    <button
-                      className="button"
+            {simulatedMachines.map((machine) => (
+              <div key={machine.id}>
+                <div>
+                  <strong>{machine.name}</strong>
+                  <p className="muted">{machine.equipment_name}</p>
+                </div>
+                <div className="simulation-controls">
+                  <label>
+                    <span className="sr-only">Scenario for {machine.name}</span>
+                    <select
+                      value={machine.simulation?.scenario || "normal"}
                       disabled={busy}
-                      onClick={() =>
+                      onChange={(event) =>
                         void action(
                           `/api/machines/${machine.id}/simulation`,
                           post({
-                            paused: !machine.simulation?.paused,
-                            scenario: machine.simulation?.scenario || "normal",
+                            paused: machine.simulation?.paused || false,
+                            scenario: event.target.value,
                           }),
                         )
                       }
                     >
-                      {machine.simulation?.paused
-                        ? "Resume readings"
-                        : "Pause readings"}
-                    </button>
-                  </div>
+                      <option value="normal">Normal readings</option>
+                      {machine.monitoring ? (
+                        machine.monitoring.measurements.map(
+                          (measurement, index) =>
+                            measurement.alarm && (
+                              <option
+                                key={measurement.key}
+                                value={`threshold-${index}`}
+                              >
+                                Test {measurement.label} alarm
+                              </option>
+                            ),
+                        )
+                      ) : (
+                        <option value="high_temperature">
+                          High temperature
+                        </option>
+                      )}
+                    </select>
+                  </label>
+                  <button
+                    className="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void action(
+                        `/api/machines/${machine.id}/simulation`,
+                        post({
+                          paused: !machine.simulation?.paused,
+                          scenario: machine.simulation?.scenario || "normal",
+                        }),
+                      )
+                    }
+                  >
+                    {machine.simulation?.paused
+                      ? "Resume readings"
+                      : "Pause readings"}
+                  </button>
                 </div>
-              ))}
+              </div>
+            ))}
           </div>
           <p className="settings-note">
-            To try the alarm workflow: choose high temperature, wait for the
-            trigger duration, acknowledge in Alarms, then choose normal
-            readings. Pause a machine for 15 seconds to see stale data.
+            Choose an alarm test, then switch to Alarms. Select Normal readings
+            to test recovery. Pause readings to test detection of missing data.
           </p>
         </section>
       )}
-      {add && (
-        <AddMachine
-          fleet={fleet}
+      {editor && (
+        <MachineEditor
+          machine={editor === "new" ? null : editor}
+          presets={fleet.profiles}
+          allowDemo={status?.mode === "simulation"}
           error={error}
-          close={() => setAdd(false)}
+          close={() => setEditor(null)}
           action={action}
+          request={request}
           busy={busy}
         />
       )}
@@ -307,117 +360,5 @@ export function SettingsView({
         </Modal>
       )}
     </>
-  );
-}
-
-function AddMachine({
-  fleet,
-  error,
-  close,
-  action,
-  busy,
-}: {
-  fleet: Fleet;
-  error: string;
-  close: () => void;
-  action: Action;
-  busy: boolean;
-}) {
-  return (
-    <Modal title="Add a machine" close={close}>
-      <form
-        className="dialog-body form-stack"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          const data = Object.fromEntries(new FormData(event.currentTarget));
-          const body = {
-            ...data,
-            manufacturer: "Unspecified",
-            model: "Unspecified",
-          };
-          if (
-            await action("/api/machines", {
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(body),
-            })
-          )
-            close();
-        }}
-      >
-        {error && (
-          <p className="inline-error" role="alert">
-            {error}
-          </p>
-        )}
-        <p className="muted">
-          Assign an existing profile. Its measurements and rules appear in the
-          shared dashboard automatically.
-        </p>
-        <label>
-          Asset ID
-          <input
-            name="id"
-            placeholder="MT_02"
-            pattern="[A-Za-z0-9_-]{1,80}"
-            maxLength={80}
-            required
-          />
-        </label>
-        <label>
-          Display name
-          <input name="name" placeholder="Motor 2" maxLength={80} required />
-        </label>
-        <label>
-          Equipment name
-          <input
-            name="equipment_name"
-            placeholder="Auxiliary circulation drive motor"
-            maxLength={160}
-            required
-          />
-        </label>
-        <label>
-          Profile
-          <select name="profile">
-            {Object.entries(fleet.profiles).map(([key, profile]) => (
-              <option key={key} value={key}>
-                {profile.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Service
-          <input
-            name="service"
-            defaultValue="Cooling-water circulation"
-            maxLength={160}
-            required
-          />
-        </label>
-        <label>
-          Location
-          <input
-            name="location"
-            defaultValue="Demo plant · Pump room"
-            maxLength={160}
-            required
-          />
-        </label>
-        <label>
-          Data source
-          <input
-            name="data_source"
-            defaultValue="simulator"
-            pattern="[A-Za-z0-9_-]{1,80}"
-            maxLength={80}
-            required
-          />
-        </label>
-        <button className="button button-primary" disabled={busy}>
-          {busy ? "Adding…" : "Add machine"}
-        </button>
-      </form>
-    </Modal>
   );
 }

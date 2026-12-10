@@ -131,7 +131,9 @@ export function useOperations() {
         throw new Error(
           typeof body.detail === "string"
             ? body.detail
-            : "The request was not accepted. Check the supplied values.",
+            : typeof body.detail?.[0]?.msg === "string"
+              ? body.detail[0].msg.replace(/^Value error, /, "")
+              : "The request was not accepted. Check the supplied values.",
         );
       return body as T;
     },
@@ -198,7 +200,11 @@ export function useOperations() {
         ...options,
       });
       setNotice(body.message);
-      await refresh();
+      try {
+        await refresh();
+      } catch {
+        setConnected(false);
+      }
       return true;
     } catch (exception) {
       setError(

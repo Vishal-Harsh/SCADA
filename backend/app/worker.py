@@ -13,6 +13,7 @@ import uuid
 from sqlalchemy import select, text
 from app import storage as db
 from app.deployment import https_url, usable_secret
+from app.monitoring import resolve_monitoring, simulated_measurements
 from app.telemetry import timestamp
 
 logger = logging.getLogger("equipment.worker")
@@ -83,19 +84,22 @@ class IngestionWorker:
             if not control or control["paused"] or asset["data_source"] != "simulator":
                 return True
             last = connection.execute(select(db.latest.c.measured_at).where(db.latest.c.machine_id == machine_id).order_by(db.latest.c.measured_at.desc()).limit(1)).scalar_one_or_none()
-            profile = service.configuration["profiles"][asset["profile"]]
+            profile, definitions = resolve_monitoring(service.configuration, asset)
             if last and (service.clock() - datetime.fromisoformat(last)).total_seconds() < profile["sample_interval_seconds"]:
                 return True
             sequence = control["sequence"] + 1
-            offset = int(hashlib.sha256(machine_id.encode()).hexdigest()[:4], 16)
-            metrics = {}
-            for index, metric in enumerate(profile["metrics"]):
-                definition = service.configuration["metrics"][metric]
-                baseline = definition["simulation_value"]
-                value = baseline + math.sin(sequence / 7 + offset + index) * abs(baseline) * 0.025
-                if metric == "Temperature" and control["scenario"] == "high_temperature":
-                    value = 92.0
-                metrics[metric] = {"value": round(value, 3), "unit": definition["unit"]}
+            if "monitoring" in asset:
+                metrics = simulated_measurements(asset, control["scenario"])
+            else:
+                offset = int(hashlib.sha256(machine_id.encode()).hexdigest()[:4], 16)
+                metrics = {}
+                for index, metric in enumerate(profile["metrics"]):
+                    definition = definitions[metric]
+                    baseline = definition["simulation_value"]
+                    value = baseline + math.sin(sequence / 7 + offset + index) * abs(baseline) * 0.025
+                    if metric == "Temperature" and control["scenario"] == "high_temperature":
+                        value = 92.0
+                    metrics[metric] = {"value": round(value, 3), "unit": definition["unit"]}
             now = timestamp(service.clock())
             service._ingest({"machine_id": machine_id, "source": "simulator", "sample_id": f"sim-{sequence}", "measured_at": now, "metrics": metrics}, now, connection=connection)
             connection.execute(db.controls.update().where(db.controls.c.machine_id == machine_id).values(sequence=sequence))

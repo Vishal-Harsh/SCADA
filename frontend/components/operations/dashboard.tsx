@@ -268,13 +268,18 @@ export default function OperationsDashboard() {
                   }
                 />
               )}
-              {tab === "history" && (
+              {tab === "history" && fleet.machines.length > 0 && (
                 <HistoryView
                   fleet={fleet}
                   request={operations.request}
                   machineId={historyMachine}
                   setMachineId={setHistoryMachine}
                 />
+              )}
+              {tab === "history" && !fleet.machines.length && (
+                <div className="empty-state">
+                  Add a machine to view its reading history.
+                </div>
               )}
               {tab === "settings" && session.role === "admin" && (
                 <SettingsView

@@ -59,6 +59,10 @@ Legacy ML/data-processing dependencies are separated into `backend/requirements-
 
 ## Configure and add equipment
 
+In **Settings → Add machine**, name the machine, choose simulated or gateway readings, and define the measurements and their units. You can set high or low warning and critical thresholds, review the result, then save it. The same form also offers an existing profile. For a gateway, the review shows the tag mapping to use with the [readings adapter](readings-generator/README.md).
+
+For a custom simulated machine, choose a measurement's alarm test in **Settings → Simulation controls**, inspect the alarm, then select **Normal readings** to confirm recovery. To update the configuration, open **Settings → Machine configuration → Edit measurements**. Saved reading keys and units stay fixed so historical values retain their meaning. An active alarm must recover before its limit can change. Each save records the account, time and prior values in **Configuration history**. Backups that include custom machines use format 2. Existing format 1 backups can still be restored.
+
 `backend/app/equipment_config.json` defines the site, metric labels, canonical units and valid ranges, equipment profiles, and seed assets. Add an asset through **Settings → Add machine**, or add a seed entry before startup. Machines reuse the same views; no new dashboard page is needed. Profile definitions are validated on startup. Changes to rules or definitions require restarting the backend and reviewing their effect on active incidents.
 
 Each profile declares metrics, sample interval, stale timeout, rule IDs, severities, trigger duration, recovery duration and recovery thresholds. For a metric with warning and critical rules, one incident is raised and escalated; it remains active until the lower recovery boundary is satisfied. Existing acknowledgements survive escalation and restart. Machine commands and setpoints are not supported.

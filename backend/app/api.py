@@ -3,7 +3,7 @@ import hmac
 import asyncio
 import json
 import os
-from typing import Annotated, Literal
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app import security
 from app.backup import export_backup, restore_backup, save_snapshot
 from app.deployment import usable_secret
+from app.monitoring import MonitoringConfiguration
 
 router = APIRouter()
 
@@ -45,7 +46,7 @@ class Sample(StrictModel):
 
 class SimulationChange(StrictModel):
     paused: bool
-    scenario: Literal["normal", "high_temperature"]
+    scenario: str = Field(pattern=r"^(normal|high_temperature|threshold-(?:[0-9]|1[0-9]))$")
 
 
 class Asset(StrictModel):
@@ -58,6 +59,12 @@ class Asset(StrictModel):
     manufacturer: str = Field(default="Unspecified", max_length=160)
     model: str = Field(default="Unspecified", max_length=160)
     data_source: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$", default="simulator")
+    monitoring: MonitoringConfiguration | None = None
+
+
+class MonitoringUpdate(StrictModel):
+    revision: int = Field(ge=1)
+    monitoring: MonitoringConfiguration
 
 
 @router.get("/auth/config")
@@ -120,10 +127,27 @@ def add_machine(body: Asset, request: Request, user=Depends(security.admin_user)
     if os.getenv("TELEMETRY_MODE", "simulation") != "simulation" and body.data_source == "simulator":
         raise HTTPException(409, "A live deployment requires an approved data source.")
     try:
-        service(request).add_asset(body.model_dump(), user["username"])
+        service(request).add_asset(body.model_dump(exclude={"monitoring"} if body.monitoring is None else None), user["username"])
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
     return {"message": "Machine added to the shared fleet view."}
+
+
+@router.post("/machines/{machine_id}/monitoring")
+def update_monitoring(machine_id: str, body: MonitoringUpdate, request: Request, user=Depends(security.admin_user)):
+    try:
+        service(request).update_monitoring(machine_id, body.monitoring.model_dump(), body.revision, user["username"])
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    return {"message": "Measurements and alarm limits saved."}
+
+
+@router.get("/machines/{machine_id}/monitoring/history")
+def monitoring_history(machine_id: str, request: Request, _user=Depends(security.admin_user)):
+    try:
+        return service(request).monitoring_history(machine_id)
+    except ValueError as error:
+        raise HTTPException(404, str(error)) from error
 
 
 @router.post("/machines/{machine_id}/simulation")

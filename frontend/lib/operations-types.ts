@@ -39,6 +39,33 @@ export type Profile = {
   sample_interval_seconds: number;
   stale_after_seconds: number;
 };
+export type AlarmLimits = {
+  direction: "above" | "below";
+  warning: number | null;
+  critical: number | null;
+  trigger_seconds: number;
+  recovery_seconds: number;
+  clear_margin: number;
+};
+export type MachineMeasurement = {
+  key: string;
+  label: string;
+  unit: string;
+  sensor_tag: string | null;
+  alarm: AlarmLimits | null;
+};
+export type MonitoringConfiguration = {
+  measurements: MachineMeasurement[];
+  sample_interval_seconds: number;
+  stale_after_seconds: number;
+};
+export type MonitoringChange = {
+  actor: string;
+  occurred_at: string;
+  revision: number;
+  before: MonitoringConfiguration | null;
+  after: MonitoringConfiguration;
+};
 export type Machine = {
   id: string;
   name: string;
@@ -55,6 +82,10 @@ export type Machine = {
   active_alarms: number;
   severity: "WARNING" | "CRITICAL" | null;
   metrics: Record<string, MetricValue>;
+  monitoring?: MonitoringConfiguration;
+  monitoring_revision?: number;
+  custom_profile?: Profile;
+  metric_definitions?: Record<string, MetricDefinition>;
   simulation?: { paused: boolean; scenario: string };
 };
 export type Alarm = {
@@ -91,6 +122,25 @@ export type Transition = {
   details: string;
 };
 export type ApiRequest = <T>(path: string, options?: RequestInit) => Promise<T>;
+
+export function machineMonitoring(fleet: Fleet, machine: Machine) {
+  return {
+    profile: machine.custom_profile ?? fleet.profiles[machine.profile],
+    definitions: machine.metric_definitions ?? fleet.metric_definitions,
+  };
+}
+
+export function machineReading(machine: Machine, metric: string) {
+  return Object.hasOwn(machine.metrics, metric)
+    ? machine.metrics[metric]
+    : undefined;
+}
+
+export function formatReading(value: number, decimals: number) {
+  return value !== 0 && Math.abs(value) < 10 ** -decimals
+    ? value.toExponential(decimals)
+    : value.toFixed(decimals);
+}
 
 export function dateTime(value: string | null) {
   return value

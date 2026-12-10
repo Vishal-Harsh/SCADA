@@ -12,6 +12,7 @@ from sqlalchemy import and_, func, select, text, true
 
 from app import storage as db
 from app.equipment import get_equipment_configuration
+from app.monitoring import MonitoringConfiguration, monitoring_audit_key, resolve_monitoring, valid_simulation_scenario
 
 BUILTIN_DEMO_IDS = ("MC_01", "MC_02", "MC_03", "MC_04", "MC_05", "MT_01")
 
@@ -32,7 +33,7 @@ def new_id():
     return uuid.uuid4().hex
 
 
-def canonical_value(value, unit, definition):
+def canonical_value(value, unit, definition, *, preserve_precision=False):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError("A reading must be a finite number.")
     target = definition["unit"]
@@ -50,7 +51,7 @@ def canonical_value(value, unit, definition):
         if converter is None:
             raise ValueError(f"Unit {unit!r} cannot be converted to {target!r}.")
         value = converter(value)
-    value = round(float(value), 9)
+    value = float(value) if preserve_precision else round(float(value), 9)
     if not definition["minimum"] <= value <= definition["maximum"]:
         raise ValueError(f"Value is outside the configured valid range for {definition['label']}.")
     if target == "boolean" and value not in (0, 1):
@@ -112,12 +113,19 @@ class TelemetryService:
 
     def _insert_asset(self, connection, asset):
         asset = dict(asset, monitoring_started_at=timestamp(self.clock()))
-        if asset["profile"] not in self.configuration["profiles"]:
+        if "monitoring" in asset:
+            if asset["profile"] != "custom":
+                raise ValueError("Custom measurements require the custom equipment profile.")
+            asset["monitoring"] = MonitoringConfiguration.model_validate(asset.get("monitoring")).model_dump()
+            asset["monitoring_revision"] = 1
+            asset["monitoring_updated_at"] = asset["monitoring_started_at"]
+        elif asset["profile"] not in self.configuration["profiles"]:
             raise ValueError("Choose an existing equipment profile.")
         if not asset.get("equipment_name") or not asset.get("location"):
             raise ValueError("Equipment name and location are required.")
         connection.execute(db.assets.insert().values(id=asset["id"], configuration=asset))
         connection.execute(db.controls.insert().values(machine_id=asset["id"], paused=False, scenario="normal", sequence=0))
+        return asset
 
     def add_asset(self, asset, actor):
         with self.transaction() as connection:
@@ -125,8 +133,71 @@ class TelemetryService:
                 raise ValueError("This built-in simulator ID is hidden. Choose a new machine ID.")
             if connection.execute(select(db.assets).where(db.assets.c.id == asset["id"])).first():
                 raise ValueError("That machine ID already exists.")
-            self._insert_asset(connection, asset)
-            connection.execute(db.transitions.insert().values(id=new_id(), alarm_id="configuration", kind="ASSET_ADDED", occurred_at=timestamp(self.clock()), actor=actor, details=json.dumps(asset)))
+            saved = self._insert_asset(connection, asset)
+            if "monitoring" in saved:
+                self._record_monitoring_change(connection, saved, actor)
+            else:
+                connection.execute(db.transitions.insert().values(id=new_id(), alarm_id="configuration", kind="ASSET_ADDED", occurred_at=timestamp(self.clock()), actor=actor, details=json.dumps(saved)))
+
+    def update_monitoring(self, machine_id, monitoring, revision, actor):
+        validated = MonitoringConfiguration.model_validate(monitoring).model_dump()
+        with self.transaction() as connection:
+            asset = self._asset(connection, machine_id, lock=True)
+            if "monitoring" not in asset:
+                raise ValueError("Only machines with custom measurements can be edited here.")
+            if asset["monitoring_revision"] != revision:
+                raise ValueError("This configuration was changed elsewhere. Reopen it before saving.")
+            previous = asset["monitoring"]
+            if previous == validated:
+                return
+
+            incoming = {measurement["key"]: measurement for measurement in validated["measurements"]}
+            changed_rules = []
+            for measurement in previous["measurements"]:
+                key = measurement["key"]
+                replacement = incoming.get(key)
+                if replacement is None or replacement["unit"] != measurement["unit"]:
+                    raise ValueError("Saved measurement keys and units must stay fixed to preserve their history.")
+                if replacement["alarm"] != measurement["alarm"]:
+                    changed_rules.append(key.lower())
+
+            if changed_rules:
+                active = select(db.alarms.c.id).where(
+                    db.alarms.c.machine_id == machine_id,
+                    db.alarms.c.rule_id.in_(changed_rules),
+                    db.alarms.c.cleared_at.is_(None),
+                ).limit(1)
+                if connection.execute(active).first():
+                    raise ValueError("Wait for the existing alarm to recover before changing its limits.")
+                connection.execute(db.rules.update().where(
+                    db.rules.c.machine_id == machine_id, db.rules.c.rule_id.in_(changed_rules)
+                ).values(pending_since=None, recovering_since=None))
+
+            updated = dict(asset, monitoring=validated, monitoring_revision=revision + 1,
+                           monitoring_updated_at=timestamp(self.clock()))
+            connection.execute(db.assets.update().where(db.assets.c.id == machine_id).values(configuration=updated))
+            connection.execute(db.controls.update().where(db.controls.c.machine_id == machine_id).values(scenario="normal"))
+            self._record_monitoring_change(connection, updated, actor, before=previous)
+
+    def _record_monitoring_change(self, connection, asset, actor, before=None):
+        connection.execute(db.transitions.insert().values(
+            id=new_id(), alarm_id=monitoring_audit_key(asset["id"]), kind="MONITORING_SAVED",
+            occurred_at=asset["monitoring_updated_at"], actor=actor,
+            details=json.dumps({"revision": asset["monitoring_revision"], "before": before, "after": asset["monitoring"]}),
+        ))
+
+    def monitoring_history(self, machine_id):
+        with self.read_transaction() as connection:
+            asset = self._asset(connection, machine_id)
+            if "monitoring" not in asset:
+                raise ValueError("This machine has no custom configuration history.")
+            records = connection.execute(select(db.transitions).where(
+                db.transitions.c.alarm_id == monitoring_audit_key(machine_id),
+                db.transitions.c.kind == "MONITORING_SAVED",
+            ).order_by(db.transitions.c.occurred_at.desc()).limit(50)).mappings()
+            history = [{"actor": row["actor"], "occurred_at": row["occurred_at"], **json.loads(row["details"])}
+                       for row in records]
+            return sorted(history, key=lambda row: row["revision"], reverse=True)
 
     def monitored_assets(self):
         query = select(db.assets)
@@ -173,14 +244,17 @@ class TelemetryService:
             asset = self._asset(connection, machine_id, lock=True)
             if source != asset["data_source"]:
                 raise ValueError("Sample source does not match this machine's configured data source.")
-            profile = self.configuration["profiles"][asset["profile"]]
+            profile, definitions = resolve_monitoring(self.configuration, asset)
             allowed = set(profile["metrics"]) | {r["metric"] for r in profile["rules"]}
             canonical = {}
             for metric, measurement in values.items():
                 if metric not in allowed:
                     raise ValueError(f"Metric {metric!r} is not configured for this machine.")
-                definition = self.configuration["metrics"][metric]
-                canonical[metric] = canonical_value(measurement["value"], measurement["unit"], definition)
+                definition = definitions[metric]
+                canonical[metric] = canonical_value(
+                    measurement["value"], measurement["unit"], definition,
+                    preserve_precision="monitoring" in asset,
+                )
             fingerprint = hashlib.sha256(json.dumps({"time": measured, "metrics": canonical}, sort_keys=True).encode()).hexdigest()
             key = hashlib.sha256(json.dumps([source, machine_id, sample_id]).encode()).hexdigest()
             previous = connection.execute(select(db.samples).where(db.samples.c.id == key)).mappings().first()
@@ -191,7 +265,7 @@ class TelemetryService:
             connection.execute(db.samples.insert().values(id=key, source=source, sample_id=sample_id, machine_id=machine_id, measured_at=measured, received_at=now, fingerprint=fingerprint))
             fresh = False
             for metric, value in canonical.items():
-                definition = self.configuration["metrics"][metric]
+                definition = definitions[metric]
                 payload = dict(machine_id=machine_id, metric=metric, value=value, unit=definition["unit"], measured_at=measured, received_at=now)
                 connection.execute(db.readings.insert().values(sample_key=key, **payload))
                 condition = and_(db.latest.c.machine_id == machine_id, db.latest.c.metric == metric)
@@ -207,7 +281,7 @@ class TelemetryService:
                 else:
                     connection.execute(db.latest.insert().values(**payload))
                 timely = (datetime.fromisoformat(now) - datetime.fromisoformat(measured)).total_seconds() <= profile["stale_after_seconds"]
-                if timely:
+                if timely and measured >= asset.get("monitoring_updated_at", measured):
                     metric_rules = [rule for rule in profile["rules"] if rule["metric"] == metric]
                     if metric_rules:
                         # One incident per metric; severity changes are recorded
@@ -274,7 +348,8 @@ class TelemetryService:
     def _raise(self, connection, machine_id, rule_id, metric, severity, message, value, unit, now):
         alarm_id = new_id()
         connection.execute(db.alarms.insert().values(id=alarm_id, machine_id=machine_id, rule_id=rule_id, metric=metric, severity=severity, message=message, value=value, unit=unit, raised_at=now, updated_at=now))
-        self._transition(connection, alarm_id, "RAISED", now, message)
+        details = f"{message} Trigger reading: {value:g} {unit}." if value is not None else message
+        self._transition(connection, alarm_id, "RAISED", now, details)
 
     def _clear(self, connection, alarm_id, now, measured=None):
         connection.execute(db.alarms.update().where(db.alarms.c.id == alarm_id).values(cleared_at=now, recovery_at=measured or now, updated_at=now))
@@ -286,15 +361,23 @@ class TelemetryService:
             started = connection.execute(select(db.state.c.value).where(db.state.c.key == "monitoring_started_at")).scalar_one()
             for stored_asset in connection.execute(self.monitored_assets()).mappings().all():
                 asset = self._asset(connection, stored_asset["id"], lock=True)
-                profile = self.configuration["profiles"][asset["profile"]]
+                profile, _ = resolve_monitoring(self.configuration, asset)
                 rows = {row["metric"]: row for row in connection.execute(select(db.latest).where(db.latest.c.machine_id == asset["id"])).mappings()}
-                stale = any(metric not in rows or (datetime.fromisoformat(now) - datetime.fromisoformat(rows[metric]["measured_at"])).total_seconds() >= profile["stale_after_seconds"] for metric in profile["metrics"])
+                missing = [
+                    metric for metric in profile["metrics"]
+                    if metric not in rows or (
+                        datetime.fromisoformat(now) - datetime.fromisoformat(rows[metric]["measured_at"])
+                    ).total_seconds() >= profile["stale_after_seconds"]
+                ]
                 if not rows and (datetime.fromisoformat(now) - datetime.fromisoformat(asset.get("monitoring_started_at", started))).total_seconds() < profile["stale_after_seconds"]:
                     continue
                 active = connection.execute(select(db.alarms).where(and_(db.alarms.c.machine_id == asset["id"], db.alarms.c.rule_id == "telemetry-stale", db.alarms.c.cleared_at.is_(None)))).mappings().first()
-                if stale:
+                if missing:
                     # Missing samples interrupt trigger/recovery continuity.
-                    connection.execute(db.rules.update().where(db.rules.c.machine_id == asset["id"]).values(pending_since=None, recovering_since=None))
+                    reset = db.rules.update().where(db.rules.c.machine_id == asset["id"])
+                    if "monitoring" in asset:
+                        reset = reset.where(db.rules.c.rule_id.in_([metric.lower() for metric in missing]))
+                    connection.execute(reset.values(pending_since=None, recovering_since=None))
                     if not active:
                         self._raise(connection, asset["id"], "telemetry-stale", "Telemetry", "WARNING", "Required readings are missing or stale. Last known values are shown.", None, "", now)
                     elif (datetime.fromisoformat(now) - datetime.fromisoformat(active["raised_at"])).total_seconds() >= 300 and active["severity"] != "CRITICAL":
@@ -324,6 +407,8 @@ class TelemetryService:
             asset = self._asset(connection, machine_id, lock=True)
             if asset["data_source"] != "simulator":
                 raise ValueError("Simulation controls only apply to simulated equipment.")
+            if not valid_simulation_scenario(asset, scenario):
+                raise ValueError("Choose a test with a configured threshold for this machine.")
             connection.execute(db.controls.update().where(db.controls.c.machine_id == machine_id).values(paused=paused, scenario=scenario))
             connection.execute(db.transitions.insert().values(id=new_id(), alarm_id="simulation", kind="SIMULATION_CHANGED", occurred_at=timestamp(self.clock()), actor=actor, details=json.dumps({"machine_id": machine_id, "paused": paused, "scenario": scenario})))
 
@@ -339,13 +424,14 @@ class TelemetryService:
             result = []
             for row in asset_rows:
                 asset = dict(row["configuration"])
-                profile = self.configuration["profiles"][asset["profile"]]
+                profile, definitions = resolve_monitoring(self.configuration, asset)
                 metrics = {r["metric"]: dict(r) for r in latest_rows if r["machine_id"] == asset["id"]}
                 ages = [(datetime.fromisoformat(now) - datetime.fromisoformat(metrics[m]["measured_at"])).total_seconds() for m in profile["metrics"] if m in metrics]
                 complete = all(m in metrics for m in profile["metrics"])
                 freshness = "awaiting" if not metrics else "stale" if not complete or max(ages, default=0) >= profile["stale_after_seconds"] else "reporting"
                 active = [dict(r) for r in active_rows if r["machine_id"] == asset["id"]]
-                result.append({**asset, "profile_label": profile["label"], "metrics": metrics, "freshness": freshness, "last_measured_at": max((r["measured_at"] for r in metrics.values()), default=None), "active_alarms": len(active), "severity": "CRITICAL" if any(a["severity"] == "CRITICAL" for a in active) else "WARNING" if active else None, "simulation": controls.get(asset["id"])})
+                custom = {"custom_profile": profile, "metric_definitions": definitions} if "monitoring" in asset else {}
+                result.append({**asset, **custom, "profile_label": profile["label"], "metrics": metrics, "freshness": freshness, "last_measured_at": max((r["measured_at"] for r in metrics.values()), default=None), "active_alarms": len(active), "severity": "CRITICAL" if any(a["severity"] == "CRITICAL" for a in active) else "WARNING" if active else None, "simulation": controls.get(asset["id"])})
             site = {"name": "Equipment monitoring", "description": ""} if self.hide_builtin_demos else self.configuration["site"]
             return {"site": site, "profiles": self.configuration["profiles"], "metric_definitions": self.configuration["metrics"], "machines": result, "alarms": [self.serialize_alarm(dict(a)) for a in events], "active_alarm_count": len(active_rows), "server_time": now}
 

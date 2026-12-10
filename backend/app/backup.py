@@ -10,6 +10,7 @@ import uuid
 
 from sqlalchemy import select
 from app import storage as db
+from app.monitoring import MonitoringConfiguration, monitoring_audit_key, resolve_monitoring, valid_simulation_scenario
 from app.telemetry import timestamp
 
 TABLES = [db.assets, db.samples, db.readings, db.latest, db.rules, db.alarms,
@@ -18,9 +19,10 @@ TABLES = [db.assets, db.samples, db.readings, db.latest, db.rules, db.alarms,
 
 def export_backup(service, connection=None):
     with (service.read_transaction() if connection is None else nullcontext(connection)) as connection:
-        payload = {"version": 1, "created_at": timestamp(service.clock()),
-                   "configuration": service.configuration,
-                   "tables": {table.name: [dict(r) for r in connection.execute(select(table)).mappings()] for table in TABLES}}
+        tables = {table.name: [dict(r) for r in connection.execute(select(table)).mappings()] for table in TABLES}
+        version = 2 if any("monitoring" in row["configuration"] for row in tables[db.assets.name]) else 1
+        payload = {"version": version, "created_at": timestamp(service.clock()),
+                   "configuration": service.configuration, "tables": tables}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
     return {"sha256": digest, "payload": payload}
 
@@ -46,7 +48,7 @@ def validate_backup(service, document):
     if not isinstance(payload, dict):
         raise ValueError("Backup payload must be an object.")
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    if digest != document.get("sha256") or payload.get("version") != 1:
+    if digest != document.get("sha256") or payload.get("version") not in (1, 2):
         raise ValueError("Backup checksum or format is invalid.")
     for key in ("profiles", "metrics"):
         if payload.get("configuration", {}).get(key) != service.configuration[key]:
@@ -87,19 +89,34 @@ def validate_backup(service, document):
                 raise ValueError(f"Backup contains duplicate rows in {table.name}.")
             primary_keys.add(key)
     known = {row["id"]: row["configuration"] for row in tables[db.assets.name]}
+    monitoring_keys = {}
+    definitions_by_machine = {}
+    allowed_by_machine = {}
     for machine_id, asset in known.items():
-        if asset.get("id") != machine_id or asset.get("profile") not in service.configuration["profiles"] or not all(asset.get(key) for key in ("equipment_name", "location", "data_source")):
+        if asset.get("id") != machine_id or not all(isinstance(asset.get(key), str) and asset[key] for key in ("equipment_name", "location", "data_source")):
             raise ValueError("Backup contains an unknown equipment profile.")
+        if "monitoring" in asset:
+            if asset.get("profile") != "custom" or payload["version"] != 2 or type(asset.get("monitoring_revision")) is not int or asset["monitoring_revision"] < 1:
+                raise ValueError("Backup contains an invalid monitoring revision.")
+            if MonitoringConfiguration.model_validate(asset["monitoring"]).model_dump() != asset["monitoring"]:
+                raise ValueError("Backup has an incomplete monitoring configuration.")
+            if timestamp(asset["monitoring_updated_at"]) != asset["monitoring_updated_at"]:
+                raise ValueError("Backup has an invalid monitoring change time.")
+            monitoring_keys[monitoring_audit_key(machine_id)] = asset
+        elif asset.get("profile") not in service.configuration["profiles"]:
+            raise ValueError("Backup contains an unknown equipment profile.")
+        profile, definitions = resolve_monitoring(service.configuration, asset)
+        definitions_by_machine[machine_id] = definitions
+        allowed_by_machine[machine_id] = set(profile["metrics"]) | {rule["metric"] for rule in profile["rules"]}
     for name in (db.samples.name, db.readings.name, db.latest.name, db.rules.name, db.controls.name):
         if any(row["machine_id"] not in known for row in tables[name]):
             raise ValueError("Backup contains readings or state for an unknown asset.")
     for name in (db.readings.name, db.latest.name):
         for row in tables[name]:
-            definition = service.configuration["metrics"].get(row["metric"])
+            definition = definitions_by_machine[row["machine_id"]].get(row["metric"])
             if not definition or row["unit"] != definition["unit"]:
                 raise ValueError("Backup has an unknown metric or incompatible unit.")
-            profile = service.configuration["profiles"][known[row["machine_id"]]["profile"]]
-            if row["metric"] not in set(profile["metrics"]) | {rule["metric"] for rule in profile["rules"]}:
+            if row["metric"] not in allowed_by_machine[row["machine_id"]]:
                 raise ValueError("Backup metric does not belong to the equipment profile.")
     saved_samples = {row["id"]: row for row in tables[db.samples.name]}
     source_ids = set()
@@ -128,15 +145,37 @@ def validate_backup(service, document):
         if bool(row["acknowledged_by"]) != bool(row["acknowledged_at"]):
             raise ValueError("Backup acknowledgement is incomplete.")
     transitions = {row["id"]: row for row in tables[db.transitions.name]}
-    if any(row["alarm_id"] not in alarms and row["alarm_id"] not in ("configuration", "simulation") for row in transitions.values()):
-        raise ValueError("Backup contains event history without its alarm.")
+    saved_revisions = {key: set() for key in monitoring_keys}
+    for row in transitions.values():
+        target = row["alarm_id"]
+        if target in monitoring_keys:
+            asset = monitoring_keys[target]
+            detail = json.loads(row["details"])
+            if not isinstance(detail, dict) or set(detail) != {"revision", "before", "after"}:
+                raise ValueError("Backup contains an invalid monitoring audit record.")
+            revision = detail["revision"]
+            if (row["kind"] != "MONITORING_SAVED" or type(revision) is not int
+                    or not 1 <= revision <= asset["monitoring_revision"] or revision in saved_revisions[target]):
+                raise ValueError("Backup contains an invalid monitoring audit revision.")
+            MonitoringConfiguration.model_validate(detail["after"])
+            if revision > 1:
+                MonitoringConfiguration.model_validate(detail["before"])
+            elif detail["before"] is not None:
+                raise ValueError("The first monitoring audit revision cannot have prior settings.")
+            if revision == asset["monitoring_revision"] and detail["after"] != asset["monitoring"]:
+                raise ValueError("Backup monitoring configuration differs from its audit record.")
+            saved_revisions[target].add(revision)
+        elif target not in alarms and target not in ("configuration", "simulation"):
+            raise ValueError("Backup contains event history without its alarm.")
+    if any(len(saved_revisions[key]) != asset["monitoring_revision"] for key, asset in monitoring_keys.items()):
+        raise ValueError("Backup is missing monitoring configuration history.")
     for row in tables[db.outbox.name]:
         if row["id"] not in transitions or row["attempts"] < 0 or row["payload"].get("id") != row["id"]:
             raise ValueError("Backup contains an invalid notification event.")
     if {row["machine_id"] for row in tables[db.controls.name]} != set(known):
         raise ValueError("Backup must include controls for every configured asset.")
     for row in tables[db.controls.name]:
-        if row["scenario"] not in ("normal", "high_temperature") or row["sequence"] < 0:
+        if not valid_simulation_scenario(known[row["machine_id"]], row["scenario"]) or row["sequence"] < 0:
             raise ValueError("Backup contains invalid simulation state.")
         sequence_values = [int(sample["sample_id"][4:]) for sample in saved_samples.values() if sample["source"] == "simulator" and sample["machine_id"] == row["machine_id"] and sample["sample_id"].startswith("sim-") and sample["sample_id"][4:].isdigit()]
         if sequence_values and row["sequence"] < max(sequence_values):

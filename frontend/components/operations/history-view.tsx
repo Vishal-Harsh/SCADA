@@ -12,6 +12,8 @@ import {
 } from "recharts";
 import {
   dateTime,
+  formatReading,
+  machineMonitoring,
   type ApiRequest,
   type Fleet,
   type HistoryPoint,
@@ -30,7 +32,7 @@ export function HistoryView({
 }) {
   const machine =
     fleet.machines.find((asset) => asset.id === machineId) || fleet.machines[0];
-  const profile = fleet.profiles[machine.profile];
+  const { profile, definitions } = machineMonitoring(fleet, machine);
   const [metricChoice, setMetricChoice] = useState("");
   const metric = profile.metrics.includes(metricChoice)
     ? metricChoice
@@ -40,7 +42,7 @@ export function HistoryView({
   const [points, setPoints] = useState<HistoryPoint[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
-  const definition = fleet.metric_definitions[metric];
+  const definition = definitions[metric];
   useEffect(() => {
     let stopped = false;
     const abort = new AbortController();
@@ -111,7 +113,7 @@ export function HistoryView({
           >
             {profile.metrics.map((key) => (
               <option key={key} value={key}>
-                {fleet.metric_definitions[key].label}
+                {definitions[key].label}
               </option>
             ))}
           </select>
@@ -193,7 +195,7 @@ export function HistoryView({
                       new Date(Number(value)).toLocaleString()
                     }
                     formatter={(value) => [
-                      `${Number(value).toFixed(definition.decimals)} ${definition.unit}`,
+                      `${formatReading(Number(value), definition.decimals)} ${definition.unit}`,
                       definition.label,
                     ]}
                     contentStyle={{
@@ -288,7 +290,9 @@ export function HistoryView({
                       .map((point, index) => (
                         <tr key={`${point.measured_at}-${index}`}>
                           <td>{dateTime(point.measured_at)}</td>
-                          <td>{point.value.toFixed(definition.decimals)}</td>
+                          <td>
+                            {formatReading(point.value, definition.decimals)}
+                          </td>
                         </tr>
                       ))}
                   </tbody>

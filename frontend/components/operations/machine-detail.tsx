@@ -3,6 +3,9 @@ import { useEffect, useId, useRef } from "react";
 import { ArrowUpRight, X } from "lucide-react";
 import {
   dateTime,
+  formatReading,
+  machineMonitoring,
+  machineReading,
   machineStatus,
   type Fleet,
   type Machine,
@@ -62,7 +65,7 @@ export function MachineDetail({
   openHistory: () => void;
   connected: boolean;
 }) {
-  const profile = fleet.profiles[machine.profile];
+  const { profile, definitions } = machineMonitoring(fleet, machine);
   return (
     <Modal title={`${machine.name} · ${machine.profile_label}`} close={close}>
       <div className="dialog-body">
@@ -90,13 +93,15 @@ export function MachineDetail({
         )}
         <div className="detail-metrics">
           {profile.metrics.map((metric) => {
-            const definition = fleet.metric_definitions[metric];
-            const value = machine.metrics[metric];
+            const definition = definitions[metric];
+            const value = machineReading(machine, metric);
             return (
               <div className="metric-block" key={metric}>
                 <span>{definition.label}</span>
                 <strong>
-                  {value ? value.value.toFixed(definition.decimals) : "—"}
+                  {value
+                    ? formatReading(value.value, definition.decimals)
+                    : "—"}
                   <small>{definition.unit}</small>
                 </strong>
                 <p>
@@ -136,15 +141,16 @@ export function MachineDetail({
           </div>
         </dl>
         <details className="profile-rules">
-          <summary>Configured example alarm rules</summary>
+          <summary>Configured alarm limits</summary>
+          {!profile.rules.length && <p>No alarm limits are configured.</p>}
           {profile.rules.map((rule) => (
             <p key={rule.id}>
-              {fleet.metric_definitions[rule.metric].label}:{" "}
+              {definitions[rule.metric].label}:{" "}
               {rule.operator === "outside"
                 ? `outside ${rule.low}–${rule.high}`
                 : `${rule.operator === "gt" ? ">" : rule.operator === "lt" ? "<" : "="} ${rule.threshold}`}{" "}
-              {fleet.metric_definitions[rule.metric].unit} ·{" "}
-              {rule.severity.toLowerCase()} after {rule.trigger_seconds}s
+              {definitions[rule.metric].unit} · {rule.severity.toLowerCase()}{" "}
+              after {rule.trigger_seconds}s
             </p>
           ))}
         </details>

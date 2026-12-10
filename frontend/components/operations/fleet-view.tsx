@@ -1,6 +1,9 @@
 import { ArrowUpRight, Cog, Droplets, Search } from "lucide-react";
 import {
   dateTime,
+  formatReading,
+  machineMonitoring,
+  machineReading,
   machineStatus,
   type Fleet,
   type Machine,
@@ -118,7 +121,8 @@ function MachineCard({
 }) {
   const stale = !connected || machine.freshness !== "reporting";
   const Icon = machine.profile === "pump" ? Droplets : Cog;
-  const metrics = fleet.profiles[machine.profile].metrics.slice(0, 2);
+  const { profile, definitions } = machineMonitoring(fleet, machine);
+  const metrics = profile.metrics.slice(0, 2);
   return (
     <button
       className={`machine-card ${!stale && machine.severity === "CRITICAL" ? "machine-critical" : ""}`}
@@ -142,13 +146,13 @@ function MachineCard({
       <p className="machine-description">{machine.equipment_name}</p>
       <div className={`card-readings ${stale ? "readings-old" : ""}`}>
         {metrics.map((metric) => {
-          const definition = fleet.metric_definitions[metric];
-          const value = machine.metrics[metric];
+          const definition = definitions[metric];
+          const value = machineReading(machine, metric);
           return (
             <div key={metric}>
               <span>{definition.label}</span>
               <strong>
-                {value ? value.value.toFixed(definition.decimals) : "—"}
+                {value ? formatReading(value.value, definition.decimals) : "—"}
                 <small>{definition.unit}</small>
               </strong>
             </div>

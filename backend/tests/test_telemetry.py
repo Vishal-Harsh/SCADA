@@ -82,6 +82,39 @@ class TelemetryFixture:
 
 
 class TelemetryTests(TelemetryFixture, unittest.TestCase):
+    def test_two_monitoring_edits_with_the_same_revision_cannot_both_commit(self):
+        monitoring = {"measurements": [{"key": "speed", "label": "Speed", "unit": "RPM",
+                                       "alarm": {"direction": "above", "warning": 1000}}]}
+        self.service.add_asset({"id": "FAN_01", "name": "Workshop fan", "profile": "custom",
+                                "equipment_name": "Workshop fan", "location": "Workshop",
+                                "data_source": "site-gateway", "monitoring": monitoring}, "admin")
+        other = TelemetryService(db.database_engine(self.url), clock=self.clock)
+        results = []
+        start = threading.Barrier(2)
+
+        def save(service, limit):
+            settings = copy.deepcopy(monitoring)
+            settings["measurements"][0]["alarm"]["warning"] = limit
+            start.wait(timeout=5)
+            try:
+                service.update_monitoring("FAN_01", settings, 1, "admin")
+                results.append("saved")
+            except ValueError as error:
+                results.append(str(error))
+
+        threads = [threading.Thread(target=save, args=(service, limit))
+                   for service, limit in ((self.service, 1200), (other, 1400))]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(5)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertCountEqual(results, ["saved", "This configuration was changed elsewhere. Reopen it before saving."])
+            self.assertEqual([event["revision"] for event in self.service.monitoring_history("FAN_01")], [2, 1])
+        finally:
+            other.engine.dispose()
+
     def test_single_demo_mode_hides_builtin_assets_without_losing_saved_data(self):
         old_alarm = self.temperature_alarm()
         self.service.add_asset({"id": "PUMP_DEMO_01", "name": "External Demo Pump", "profile": "pump",
