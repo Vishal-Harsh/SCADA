@@ -1,0 +1,11 @@
+{
+  "machine_id": "PUMP_SITE_01",
+  "source": "site-pump-gateway",
+  "metrics": {
+    "Temperature": {"tag": "TT_101", "unit": "°C"},
+    "Pressure": {"tag": "PT_101", "unit": "kPa"},
+    "Vibration": {"tag": "VT_101", "unit": "mm/s"},
+    "Voltage": {"tag": "V_101", "unit": "V"},
+    "Current": {"tag": "I_101", "unit": "A"}
+  }
+}

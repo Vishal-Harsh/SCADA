@@ -76,6 +76,8 @@ Simulation settings and sequences persist. Restarting the API retains readings, 
 
 ## Send readings
 
+For a working external source, run the [standalone pump readings generator](readings-generator/README.md). Its local simulation and configurable gateway adapter both use the ingestion API below.
+
 Set a random `INGESTION_API_KEY` of at least 32 characters. An approved gateway sends `POST /api/ingest` with `X-Ingestion-Key`. Its source must match the configured asset source. Example payload:
 
 ```json
