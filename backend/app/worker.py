@@ -1,4 +1,4 @@
-"""Leased ingestion and independent notification delivery supervisors."""
+"""Leased ingestion, public telemetry and notification delivery supervisors."""
 from datetime import datetime, timedelta
 import hashlib
 import hmac
@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import threading
+from urllib.error import HTTPError
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 import uuid
 
@@ -14,9 +15,16 @@ from sqlalchemy import select, text
 from app import storage as db
 from app.deployment import https_url, usable_secret
 from app.monitoring import resolve_monitoring, simulated_measurements
+from app.public_heatpump import MACHINE_ID as PUBLIC_HEATPUMP_ID, POLL_SECONDS, PublicHeatPumpFeed, retry_after_seconds
 from app.telemetry import timestamp
 
 logger = logging.getLogger("equipment.worker")
+
+LEASE_LOCKS = {
+    "ingestion_lease": 7081242,
+    "notification_lease": 7081244,
+    "public_heatpump_lease": 7081246,
+}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -33,6 +41,7 @@ class IngestionWorker:
         self.stop_event = threading.Event()
         self.thread = None
         self.notification_thread = None
+        self.public_heatpump_thread = None
 
     def _lease_row(self, connection, key):
         query = select(db.state).where(db.state.c.key == key)
@@ -40,27 +49,26 @@ class IngestionWorker:
             query = query.with_for_update()
         return connection.execute(query).mappings().first()
 
-    def _claim(self, key="ingestion_lease"):
+    def _claim(self, key="ingestion_lease", lease_seconds=10, *, renew=True):
         service = self.service
         with service.transaction() as connection:
             if service.engine.dialect.name == "postgresql":
-                lock_id = 7081242 if key == "ingestion_lease" else 7081244
-                connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_id})
+                connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LEASE_LOCKS[key]})
             row = self._lease_row(connection, key)
             now = timestamp(service.clock())
             if row:
                 lease = json.loads(row["value"])
-                if lease["owner"] != self.owner and lease["until"] > now:
+                if lease["until"] > now and (not renew or lease["owner"] != self.owner):
                     return False
-            value = self._lease_value()
+            value = self._lease_value(lease_seconds)
             if row:
                 connection.execute(db.state.update().where(db.state.c.key == key).values(value=value))
             else:
                 connection.execute(db.state.insert().values(key=key, value=value))
             return True
 
-    def _lease_value(self):
-        return json.dumps({"owner": self.owner, "until": timestamp(self.service.clock() + timedelta(seconds=10))})
+    def _lease_value(self, lease_seconds=10):
+        return json.dumps({"owner": self.owner, "until": timestamp(self.service.clock() + timedelta(seconds=lease_seconds))})
 
     def _owns_ingestion(self, connection):
         row = self._lease_row(connection, "ingestion_lease")
@@ -169,6 +177,9 @@ class IngestionWorker:
         if os.getenv("ALARM_WEBHOOK_URL"):
             self.notification_thread = threading.Thread(target=self._run_notifications, name="equipment-notifications", daemon=True)
             self.notification_thread.start()
+        if os.getenv("PUBLIC_HEATPUMP_ENABLED", "false").lower() == "true":
+            self.public_heatpump_thread = threading.Thread(target=self._run_public_heatpump, name="equipment-public-heatpump", daemon=True)
+            self.public_heatpump_thread.start()
 
     def _run(self):
         while not self.stop_event.wait(1):
@@ -185,11 +196,43 @@ class IngestionWorker:
             except Exception:
                 logger.exception("notification_cycle_failed")
 
+    def _run_public_heatpump(self):
+        feed = PublicHeatPumpFeed(self.service)
+        key = "public_heatpump_lease"
+        delay = 0
+        while not self.stop_event.wait(min(delay, 86400)):
+            delay = POLL_SECONDS
+            try:
+                if not self._claim(key, lease_seconds=POLL_SECONDS, renew=False):
+                    delay = 15
+                    continue
+            except Exception:
+                logger.exception("public_heatpump_lease_failed")
+                continue
+
+            try:
+                imported = feed.poll()
+                if imported:
+                    logger.info("public_heatpump_imported machine_id=%s samples=%s", PUBLIC_HEATPUMP_ID, imported)
+            except Exception as error:
+                delay = POLL_SECONDS * 2
+                if isinstance(error, HTTPError):
+                    delay = max(delay, retry_after_seconds(error, self.service.clock()))
+                    error.close()
+                    logger.warning("public_heatpump_http_failed status=%s retry_seconds=%s", error.code, delay)
+                else:
+                    logger.exception("public_heatpump_cycle_failed")
+                try:
+                    self._claim(key, lease_seconds=delay)
+                except Exception:
+                    logger.exception("public_heatpump_backoff_lease_failed")
+
     def stop(self):
         self.stop_event.set()
-        for thread in (self.thread, self.notification_thread):
+        for thread in (self.thread, self.notification_thread, self.public_heatpump_thread):
             if thread:
                 thread.join(timeout=20)
+        # Keep the public poll lease until expiry so a redeploy cannot reset its cooldown.
         with self.service.transaction() as connection:
             for key in ("ingestion_lease", "notification_lease"):
                 row = self._lease_row(connection, key)

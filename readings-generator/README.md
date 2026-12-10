@@ -38,3 +38,9 @@ Set `HOSTED_PUMP_DEMO=true` on the existing backend in simulation mode. The API 
 Set `SCADA_HIDE_BUILTIN_DEMOS=true` for the one-machine prototype. This omits the six built-in simulators from monitoring, history selection and alarms. Their saved records remain in backups. The external demo and machines added by an administrator remain visible. Set the flag to `false` and redeploy to show the built-in defaults again.
 
 The publisher runs while the backend is awake. After the host sleeps, the next dashboard visit can take time to wake the backend and receive fresh readings. Setting `HOSTED_PUMP_DEMO=false` stops publication on the next deployment. Previous readings and the pump record stay in the database.
+
+## Public heat pump readings
+
+Set `PUBLIC_HEATPUMP_ENABLED=true` on the backend with the ingestion worker enabled. SCADA adds Public Heat Pump #2 and reads the published electrical power in watts from [HeatpumpMonitor.org system #2](https://heatpumpmonitor.org/dashboard?id=2). The [source data is licensed CC BY 4.0](https://heatpumpmonitor.org/about).
+
+The connector requests one-minute readings every two minutes while the backend is awake. It keeps the published timestamps, skips missing values, and imports each timestamp once. SCADA marks the readings stale after ten minutes without a new measured value. Setting the flag to `false` stops future requests and keeps the stored readings.

@@ -66,6 +66,10 @@ export function MachineDetail({
   connected: boolean;
 }) {
   const { profile, definitions } = machineMonitoring(fleet, machine);
+  const publicHeatPump = machine.data_source === "heatpumpmonitor-public";
+  const simulated = ["simulator", "simulated-external-pump"].includes(
+    machine.data_source,
+  );
   return (
     <Modal title={`${machine.name} · ${machine.profile_label}`} close={close}>
       <div className="dialog-body">
@@ -81,9 +85,11 @@ export function MachineDetail({
             {connected ? machineStatus(machine) : "Connection lost"}
           </span>
           <span className="muted">
-            {machine.data_source === "simulator"
-              ? "Generated demo readings"
-              : machine.data_source}
+            {publicHeatPump
+              ? "Public measured readings"
+              : simulated
+                ? "Generated demo readings"
+                : machine.data_source}
           </span>
         </div>
         {(!connected || machine.freshness === "stale") && (
@@ -119,6 +125,30 @@ export function MachineDetail({
           Explore readings <ArrowUpRight size={16} />
         </button>
         <dl className="identity-list">
+          {publicHeatPump && (
+            <div>
+              <dt>Data source</dt>
+              <dd>
+                <a
+                  className="underline"
+                  href="https://heatpumpmonitor.org/dashboard?id=2"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  HeatpumpMonitor.org system #2
+                </a>{" "}
+                ·{" "}
+                <a
+                  className="underline"
+                  href="https://creativecommons.org/licenses/by/4.0/"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  CC BY 4.0
+                </a>
+              </dd>
+            </div>
+          )}
           <div>
             <dt>Equipment type</dt>
             <dd>{profile.description}</dd>
