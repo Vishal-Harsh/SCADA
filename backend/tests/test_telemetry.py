@@ -251,6 +251,70 @@ class TelemetryTests(TelemetryFixture, unittest.TestCase):
         self.service.ingest(self.sample(metrics={"Temperature": {"value": 60, "unit": "°C"}}))
         asset = next(m for m in self.service.snapshot()["machines"] if m["id"] == "MC_03")
         self.assertEqual(asset["freshness"], "stale")
+        self.assertCountEqual(asset["stale_metrics"], ["Pressure", "Vibration", "Voltage", "Current"])
+
+    def test_stale_pressure_does_not_interrupt_temperature_alarm_or_recovery(self):
+        self.service.ingest(self.sample())
+        self.clock.advance(20)
+        for temperature in [90, 90, 60, 60]:
+            self.service.ingest(self.sample(metrics={"Temperature": {"value": temperature, "unit": "°C"}}))
+            self.service.check_freshness()
+            self.clock.advance(5)
+        incidents = {event["rule_id"]: event for event in self.service.snapshot()["alarms"]
+                     if event["machine_id"] == "MC_03"}
+        self.assertEqual(incidents["temperature"]["status"], "CLEARED")
+        self.assertEqual(incidents["telemetry-stale"]["status"], "ACTIVE")
+
+    def test_timeout_resets_only_the_missing_sensor_timer(self):
+        self.service.ingest(self.sample(temperature=90))
+        self.clock.advance(15)
+        self.service.check_freshness()
+        with self.service.engine.connect() as connection:
+            pending = connection.execute(select(db.rules.c.pending_since).where(
+                db.rules.c.machine_id == "MC_03", db.rules.c.rule_id == "temperature"
+            )).scalar_one()
+        self.assertIsNone(pending)
+
+    def test_reading_at_timeout_cannot_confirm_recovery(self):
+        alarm = self.temperature_alarm()
+        self.clock.advance(5)
+        self.service.ingest(self.sample(temperature=60))
+        delayed = self.clock() + timedelta(seconds=5)
+        self.clock.advance(20)
+        self.service.ingest(self.sample(temperature=60, measured_at=delayed))
+        event = next(a for a in self.service.snapshot()["alarms"] if a["id"] == alarm["id"])
+        self.assertIsNone(event["cleared_at"])
+
+    def test_first_reading_timeout_is_stale_until_valid_data_arrives(self):
+        def current_asset():
+            return next(asset for asset in self.service.snapshot()["machines"] if asset["id"] == "MC_03")
+
+        self.assertEqual(current_asset()["freshness"], "awaiting")
+        self.clock.advance(16)
+        self.service.check_freshness()
+        self.assertEqual(current_asset()["freshness"], "stale")
+        self.assertIsNone(current_asset()["last_measured_at"])
+        self.service.ingest(self.sample())
+        self.service.check_freshness()
+        self.assertEqual(current_asset()["freshness"], "reporting")
+        self.assertEqual(current_asset()["stale_metrics"], [])
+
+    def test_open_alarms_survive_the_recent_history_limit(self):
+        active = self.temperature_alarm()
+        self.service.acknowledge(active["id"], "operator")
+        self.clock.advance(1)
+        now = timestamp(self.clock())
+        with self.service.transaction() as connection:
+            connection.execute(db.alarms.insert(), [
+                dict(id=f"history-{index}", machine_id="MC_03", rule_id="pressure",
+                     metric="Pressure", severity="WARNING", message="Recovered",
+                     raised_at=now, updated_at=now, cleared_at=now)
+                for index in range(501)
+            ])
+        fleet = self.service.snapshot()
+        self.assertEqual(fleet["active_alarm_count"], 1)
+        self.assertEqual([a["id"] for a in fleet["alarms"] if a["status"] == "ACKNOWLEDGED"], [active["id"]])
+        self.assertEqual(len(fleet["alarms"]), 501)
 
     def test_severity_escalates_on_one_incident(self):
         self.service.ingest(self.sample(temperature=75))

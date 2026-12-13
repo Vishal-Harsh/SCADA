@@ -59,7 +59,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/alarms/{alarm['id']}/acknowledge", headers=self.headers("operator")).status_code, 409)
 
     def test_live_mode_disables_simulator_commands(self):
+        self.assertTrue(self.client.get("/api/fleet", headers=self.headers("admin")).json()["simulation_enabled"])
         with patch.dict(os.environ, {"TELEMETRY_MODE": "live"}):
+            self.assertFalse(self.client.get("/api/fleet", headers=self.headers("admin")).json()["simulation_enabled"])
             self.assertEqual(self.client.post("/api/machines/MC_03/simulation", json={"paused": False, "scenario": "high_temperature"}, headers=self.headers("admin")).status_code, 403)
 
     def test_admin_only_sign_in_blocks_non_admin_dashboard_reads_and_preserves_ingestion(self):

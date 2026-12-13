@@ -86,7 +86,7 @@ def me(user=Depends(security.current_user)):
 
 @router.get("/fleet")
 def fleet(request: Request, _user=Depends(security.current_user)):
-    return service(request).snapshot()
+    return {**service(request).snapshot(), "simulation_enabled": os.getenv("TELEMETRY_MODE", "simulation") == "simulation"}
 
 
 @router.get("/machines/{machine_id}/history")

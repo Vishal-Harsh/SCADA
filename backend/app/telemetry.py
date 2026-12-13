@@ -1,4 +1,5 @@
 """Transactional ingestion and alarm state, independent of HTTP polling."""
+from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -8,7 +9,7 @@ import os
 import threading
 import uuid
 
-from sqlalchemy import and_, func, select, text, true
+from sqlalchemy import and_, func, or_, select, text, true
 
 from app import storage as db
 from app.equipment import get_equipment_configuration
@@ -31,6 +32,21 @@ def timestamp(value):
 
 def new_id():
     return uuid.uuid4().hex
+
+
+def measurement_state(asset, profile, readings, now, started):
+    """Use the same per-sensor timeout for the dashboard and the alarm worker."""
+    timeout = profile["stale_after_seconds"]
+    if not readings:
+        since = datetime.fromisoformat(asset.get("monitoring_started_at", started))
+        if (now - since).total_seconds() < timeout:
+            return "awaiting", []
+    missing = [
+        metric for metric in profile["metrics"]
+        if metric not in readings
+        or (now - datetime.fromisoformat(readings[metric]["measured_at"])).total_seconds() >= timeout
+    ]
+    return ("stale" if missing else "reporting"), missing
 
 
 def canonical_value(value, unit, definition, *, preserve_precision=False):
@@ -272,15 +288,16 @@ class TelemetryService:
                 current = connection.execute(select(db.latest).where(condition)).mappings().first()
                 if current and measured <= current["measured_at"]:
                     continue
-                if current and (datetime.fromisoformat(measured) - datetime.fromisoformat(current["measured_at"])).total_seconds() >= profile["stale_after_seconds"]:
-                    rule_ids = [metric.lower()]
-                    connection.execute(db.rules.update().where(and_(db.rules.c.machine_id == machine_id, db.rules.c.rule_id.in_(rule_ids))).values(pending_since=None, recovering_since=None))
+                measured_at = datetime.fromisoformat(measured)
+                timeout = profile["stale_after_seconds"]
+                timely = (datetime.fromisoformat(now) - measured_at).total_seconds() < timeout
+                if current and (not timely or (measured_at - datetime.fromisoformat(current["measured_at"])).total_seconds() >= timeout):
+                    self._interrupt_timers(connection, machine_id, [metric])
                 fresh = True
                 if current:
                     connection.execute(db.latest.update().where(condition).values(**payload))
                 else:
                     connection.execute(db.latest.insert().values(**payload))
-                timely = (datetime.fromisoformat(now) - datetime.fromisoformat(measured)).total_seconds() <= profile["stale_after_seconds"]
                 if timely and measured >= asset.get("monitoring_updated_at", measured):
                     metric_rules = [rule for rule in profile["rules"] if rule["metric"] == metric]
                     if metric_rules:
@@ -355,6 +372,15 @@ class TelemetryService:
         connection.execute(db.alarms.update().where(db.alarms.c.id == alarm_id).values(cleared_at=now, recovery_at=measured or now, updated_at=now))
         self._transition(connection, alarm_id, "CLEARED", now, "Valid readings satisfy the configured recovery rule.")
 
+    @staticmethod
+    def _interrupt_timers(connection, machine_id, metrics):
+        # Each sensor shares one incident across warning and critical limits.
+        connection.execute(db.rules.update().where(
+            db.rules.c.machine_id == machine_id,
+            db.rules.c.rule_id.in_([metric.lower() for metric in metrics]),
+            or_(db.rules.c.pending_since.is_not(None), db.rules.c.recovering_since.is_not(None)),
+        ).values(pending_since=None, recovering_since=None))
+
     def check_freshness(self):
         now = timestamp(self.clock())
         with self.transaction() as connection:
@@ -363,26 +389,17 @@ class TelemetryService:
                 asset = self._asset(connection, stored_asset["id"], lock=True)
                 profile, _ = resolve_monitoring(self.configuration, asset)
                 rows = {row["metric"]: row for row in connection.execute(select(db.latest).where(db.latest.c.machine_id == asset["id"])).mappings()}
-                missing = [
-                    metric for metric in profile["metrics"]
-                    if metric not in rows or (
-                        datetime.fromisoformat(now) - datetime.fromisoformat(rows[metric]["measured_at"])
-                    ).total_seconds() >= profile["stale_after_seconds"]
-                ]
-                if not rows and (datetime.fromisoformat(now) - datetime.fromisoformat(asset.get("monitoring_started_at", started))).total_seconds() < profile["stale_after_seconds"]:
+                state, missing = measurement_state(asset, profile, rows, datetime.fromisoformat(now), started)
+                if state == "awaiting":
                     continue
                 active = connection.execute(select(db.alarms).where(and_(db.alarms.c.machine_id == asset["id"], db.alarms.c.rule_id == "telemetry-stale", db.alarms.c.cleared_at.is_(None)))).mappings().first()
                 if missing:
-                    # Missing samples interrupt trigger/recovery continuity.
-                    reset = db.rules.update().where(db.rules.c.machine_id == asset["id"])
-                    if "monitoring" in asset:
-                        reset = reset.where(db.rules.c.rule_id.in_([metric.lower() for metric in missing]))
-                    connection.execute(reset.values(pending_since=None, recovering_since=None))
+                    self._interrupt_timers(connection, asset["id"], missing)
                     if not active:
                         self._raise(connection, asset["id"], "telemetry-stale", "Telemetry", "WARNING", "Required readings are missing or stale. Last known values are shown.", None, "", now)
                     elif (datetime.fromisoformat(now) - datetime.fromisoformat(active["raised_at"])).total_seconds() >= 300 and active["severity"] != "CRITICAL":
                         connection.execute(db.alarms.update().where(db.alarms.c.id == active["id"]).values(severity="CRITICAL", updated_at=now))
-                        self._transition(connection, active["id"], "ESCALATED", now, "No fresh required readings for five minutes.")
+                        self._transition(connection, active["id"], "ESCALATED", now, "One or more required readings have been missing or stale for five minutes.")
                 elif active:
                     self._clear(connection, active["id"], now)
 
@@ -416,24 +433,46 @@ class TelemetryService:
         now = timestamp(self.clock())
         with self.read_transaction() as connection:
             asset_rows = connection.execute(self.monitored_assets()).mappings().all()
-            latest_rows = connection.execute(select(db.latest)).mappings().all()
-            alarms_query = select(db.alarms).where(self.monitored_machine_filter(db.alarms.c.machine_id))
-            events = connection.execute(alarms_query.order_by(db.alarms.c.raised_at.desc()).limit(500)).mappings().all()
-            active_rows = connection.execute(alarms_query.where(db.alarms.c.cleared_at.is_(None), ~db.alarms.c.rule_id.like("legacy-%"))).mappings().all()
+            started = connection.execute(select(db.state.c.value).where(db.state.c.key == "monitoring_started_at")).scalar_one()
+            latest = defaultdict(dict)
+            readings = select(db.latest).where(self.monitored_machine_filter(db.latest.c.machine_id))
+            for reading in connection.execute(readings).mappings():
+                latest[reading["machine_id"]][reading["metric"]] = dict(reading)
+            # Limit historical events only. Read the list and counts from one query
+            # so a concurrent acknowledgement or recovery cannot disagree with a badge.
+            visible = self.monitored_machine_filter(db.alarms.c.machine_id)
+            order = (db.alarms.c.raised_at.desc(), db.alarms.c.id.desc())
+            recent = select(db.alarms.c.id).where(visible).order_by(*order).limit(500)
+            unresolved = and_(db.alarms.c.cleared_at.is_(None), ~db.alarms.c.rule_id.like("legacy-%"))
+            query = select(db.alarms).where(visible, or_(unresolved, db.alarms.c.id.in_(recent))).order_by(*order)
+            events = [self.serialize_alarm(dict(row)) for row in connection.execute(query).mappings()]
+            open_by_machine = defaultdict(list)
+            for event in events:
+                if event["status"] in ("ACTIVE", "ACKNOWLEDGED"):
+                    open_by_machine[event["machine_id"]].append(event)
             controls = {r["machine_id"]: dict(r) for r in connection.execute(select(db.controls)).mappings()}
             result = []
             for row in asset_rows:
                 asset = dict(row["configuration"])
                 profile, definitions = resolve_monitoring(self.configuration, asset)
-                metrics = {r["metric"]: dict(r) for r in latest_rows if r["machine_id"] == asset["id"]}
-                ages = [(datetime.fromisoformat(now) - datetime.fromisoformat(metrics[m]["measured_at"])).total_seconds() for m in profile["metrics"] if m in metrics]
-                complete = all(m in metrics for m in profile["metrics"])
-                freshness = "awaiting" if not metrics else "stale" if not complete or max(ages, default=0) >= profile["stale_after_seconds"] else "reporting"
-                active = [dict(r) for r in active_rows if r["machine_id"] == asset["id"]]
+                metrics = latest[asset["id"]]
+                freshness, missing = measurement_state(asset, profile, metrics, datetime.fromisoformat(now), started)
+                active = open_by_machine[asset["id"]]
                 custom = {"custom_profile": profile, "metric_definitions": definitions} if "monitoring" in asset else {}
-                result.append({**asset, **custom, "profile_label": profile["label"], "metrics": metrics, "freshness": freshness, "last_measured_at": max((r["measured_at"] for r in metrics.values()), default=None), "active_alarms": len(active), "severity": "CRITICAL" if any(a["severity"] == "CRITICAL" for a in active) else "WARNING" if active else None, "simulation": controls.get(asset["id"])})
+                result.append({
+                    **asset, **custom, "profile_label": profile["label"], "metrics": metrics,
+                    "freshness": freshness, "stale_metrics": missing,
+                    "last_measured_at": max((r["measured_at"] for r in metrics.values()), default=None),
+                    "active_alarms": len(active),
+                    "severity": "CRITICAL" if any(a["severity"] == "CRITICAL" for a in active) else "WARNING" if active else None,
+                    "simulation": controls.get(asset["id"]),
+                })
             site = {"name": "Equipment monitoring", "description": ""} if self.hide_builtin_demos else self.configuration["site"]
-            return {"site": site, "profiles": self.configuration["profiles"], "metric_definitions": self.configuration["metrics"], "machines": result, "alarms": [self.serialize_alarm(dict(a)) for a in events], "active_alarm_count": len(active_rows), "server_time": now}
+            return {
+                "site": site, "profiles": self.configuration["profiles"],
+                "metric_definitions": self.configuration["metrics"], "machines": result,
+                "alarms": events, "active_alarm_count": sum(map(len, open_by_machine.values())), "server_time": now,
+            }
 
     @staticmethod
     def serialize_alarm(alarm):
