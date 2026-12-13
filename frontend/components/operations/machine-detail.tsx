@@ -4,9 +4,11 @@ import { ArrowUpRight, X } from "lucide-react";
 import {
   dateTime,
   formatReading,
+  isReadingStale,
   machineMonitoring,
   machineReading,
   machineStatus,
+  statusTone,
   type Fleet,
   type Machine,
 } from "@/lib/operations-types";
@@ -79,9 +81,7 @@ export function MachineDetail({
           {machine.service} · {machine.location}
         </p>
         <div className="detail-status">
-          <span
-            className={`status-pill ${!connected || machine.freshness !== "reporting" ? "status-stale" : machine.severity ? "status-alert" : "status-good"}`}
-          >
+          <span className={`status-pill ${statusTone(machine, connected)}`}>
             {connected ? machineStatus(machine) : "Connection lost"}
           </span>
           <span className="muted">
@@ -94,15 +94,20 @@ export function MachineDetail({
         </div>
         {(!connected || machine.freshness === "stale") && (
           <p className="inline-warning">
-            These are last known values. Fresh readings are unavailable.
+            {!connected
+              ? "Connection lost. All values are from the last successful sync."
+              : machine.last_measured_at
+                ? "Some readings are overdue. Check the times below."
+                : "The first reading is overdue. Check the data source."}
           </p>
         )}
         <div className="detail-metrics">
           {profile.metrics.map((metric) => {
             const definition = definitions[metric];
             const value = machineReading(machine, metric);
+            const stale = !connected || isReadingStale(machine, metric);
             return (
-              <div className="metric-block" key={metric}>
+              <div className="metric-block" data-stale={stale} key={metric}>
                 <span>{definition.label}</span>
                 <strong>
                   {value
@@ -111,7 +116,18 @@ export function MachineDetail({
                   <small>{definition.unit}</small>
                 </strong>
                 <p>
-                  {value ? dateTime(value.measured_at) : "No reading received"}
+                  {value ? (
+                    <>
+                      {stale && <b>Last known · </b>}
+                      <time dateTime={value.measured_at}>
+                        {dateTime(value.measured_at)}
+                      </time>
+                    </>
+                  ) : stale ? (
+                    "Reading overdue"
+                  ) : (
+                    "Awaiting first reading"
+                  )}
                 </p>
               </div>
             );

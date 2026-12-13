@@ -2,11 +2,13 @@
   "name": "frontend",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "node --experimental-strip-types --test tests/operations.test.mjs",
     "format": "prettier --write app components/operations lib/operations-types.ts lib/use-operations.ts next.config.ts",
     "format:check": "prettier --check app components/operations lib/operations-types.ts lib/use-operations.ts next.config.ts"
   },

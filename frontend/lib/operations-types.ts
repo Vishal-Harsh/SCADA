@@ -78,6 +78,7 @@ export type Machine = {
   model: string;
   data_source: string;
   freshness: "reporting" | "stale" | "awaiting";
+  stale_metrics?: string[];
   last_measured_at: string | null;
   active_alarms: number;
   severity: "WARNING" | "CRITICAL" | null;
@@ -105,6 +106,7 @@ export type Alarm = {
   status: "ACTIVE" | "ACKNOWLEDGED" | "CLEARED" | "IMPORTED";
 };
 export type Fleet = {
+  simulation_enabled?: boolean;
   site: { name: string; description: string };
   profiles: Record<string, Profile>;
   metric_definitions: Record<string, MetricDefinition>;
@@ -136,6 +138,41 @@ export function machineReading(machine: Machine, metric: string) {
     : undefined;
 }
 
+export function isReadingStale(machine: Machine, metric: string) {
+  return (
+    machine.stale_metrics?.includes(metric) ?? machine.freshness === "stale"
+  );
+}
+
+export function primaryMetric(machine: Machine, profile: Profile) {
+  return machine.profile === "pump" && profile.metrics.includes("Pressure")
+    ? "Pressure"
+    : profile.metrics[0];
+}
+
+export function statusTone(machine: Machine, connected: boolean) {
+  if (!connected || machine.freshness === "stale" || machine.active_alarms)
+    return "status-alert";
+  return machine.freshness === "awaiting" ? "status-stale" : "status-good";
+}
+
+export function historyChartData(
+  points: HistoryPoint[],
+  timeoutSeconds: number,
+) {
+  // Null breaks the plotted line without fabricating samples for the table or export.
+  const data: { time: number; value: number | null }[] = [];
+  for (const point of points) {
+    const time = Date.parse(point.measured_at);
+    const previous = data.at(-1);
+    if (previous && time - previous.time >= timeoutSeconds * 1000) {
+      data.push({ time: (previous.time + time) / 2, value: null });
+    }
+    data.push({ time, value: point.value });
+  }
+  return data;
+}
+
 export function formatReading(value: number, decimals: number) {
   return value !== 0 && Math.abs(value) < 10 ** -decimals
     ? value.toExponential(decimals)
@@ -152,7 +189,10 @@ export function dateTime(value: string | null) {
 }
 
 export function machineStatus(machine: Machine) {
-  if (machine.freshness === "stale") return "Stale readings";
+  if (machine.freshness === "stale")
+    return machine.severity === "CRITICAL"
+      ? "Critical · Stale readings"
+      : "Stale readings";
   if (machine.freshness === "awaiting") return "Awaiting data";
   if (machine.severity === "CRITICAL") return "Critical alarm";
   if (machine.active_alarms) return "Needs attention";

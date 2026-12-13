@@ -13,11 +13,14 @@ export function useOperations() {
   const [auth, setAuth] = useState<AuthConfiguration | null>(null);
   const [ready, setReady] = useState(false);
   const [fleet, setFleet] = useState<Fleet | null>(null);
-  const [connected, setConnected] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const manager = useRef<UserManager | null>(null);
+  const sessionRequests = useRef(new AbortController());
+  const latestRefresh = useRef(0);
+  const lastContact = useRef(0);
 
   useEffect(() => {
     if (!notice) return;
@@ -96,35 +99,50 @@ export function useOperations() {
     };
   }, []);
 
-  const logout = useCallback(() => {
+  const endSession = useCallback((message = "") => {
+    sessionRequests.current.abort();
+    latestRefresh.current++;
     window.sessionStorage.removeItem("equipment-session");
     setSession(null);
     setFleet(null);
-    if (manager.current) void manager.current.signoutRedirect();
+    setRefreshFailed(false);
+    setError(message);
+    setNotice("");
+    setBusy(false);
   }, []);
+
+  const logout = useCallback(() => {
+    endSession();
+    if (manager.current) void manager.current.signoutRedirect();
+  }, [endSession]);
 
   const request = useCallback(
     async <T>(path: string, options: RequestInit = {}): Promise<T> => {
       const headers = new Headers(options.headers);
       if (session)
         headers.set("Authorization", `Bearer ${session.access_token}`);
+      const signals = [
+        sessionRequests.current.signal,
+        AbortSignal.timeout(15000),
+      ];
+      if (options.signal) signals.push(options.signal);
+      const signal = AbortSignal.any(signals);
       const response = await fetch(`${API_URL}${path}`, {
         ...options,
         headers,
-        signal: options.signal || AbortSignal.timeout(15000),
+        signal,
       });
-      if (response.status === 401) {
-        window.sessionStorage.removeItem("equipment-session");
-        setSession(null);
-        setFleet(null);
-        throw new Error("Your session expired. Please sign in again.");
-      }
-      if (response.status === 403 && path === "/api/fleet") {
-        window.sessionStorage.removeItem("equipment-session");
-        setSession(null);
-        setFleet(null);
-        setError("Administrator access is required.");
-        throw new Error("Administrator access is required.");
+      signal.throwIfAborted();
+      if (
+        response.status === 401 ||
+        (response.status === 403 && path === "/api/fleet")
+      ) {
+        const message =
+          response.status === 401
+            ? "Your session expired. Please sign in again."
+            : "Administrator access is required.";
+        endSession(message);
+        throw new Error(message);
       }
       const body = await response.json();
       if (!response.ok)
@@ -137,14 +155,22 @@ export function useOperations() {
         );
       return body as T;
     },
-    [session],
+    [session, endSession],
   );
 
   const refresh = useCallback(async () => {
-    const data = await request<Fleet>("/api/fleet");
-    setFleet(data);
-    setConnected(true);
-    return data;
+    // A slow poll must never overwrite a later retry or alarm acknowledgement.
+    const sequence = ++latestRefresh.current;
+    try {
+      const data = await request<Fleet>("/api/fleet", { cache: "no-store" });
+      if (sequence === latestRefresh.current) {
+        setFleet(data);
+        setRefreshFailed(false);
+        lastContact.current = Date.now();
+      }
+    } catch {
+      if (sequence === latestRefresh.current) setRefreshFailed(true);
+    }
   }, [request]);
 
   useEffect(() => {
@@ -152,17 +178,28 @@ export function useOperations() {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
-      try {
-        await refresh();
-      } catch {
-        if (!stopped) setConnected(false);
-      } finally {
-        if (!stopped) timer = setTimeout(poll, 5000);
-      }
+      await refresh();
+      if (!stopped) timer = setTimeout(poll, 5000);
     }
+    function onResume() {
+      if (document.hidden) return;
+      // A suspended browser can resume with a much older snapshot still visible.
+      if (Date.now() - lastContact.current >= 15000) setRefreshFailed(true);
+      void refresh();
+    }
+    function onOffline() {
+      latestRefresh.current++;
+      setRefreshFailed(true);
+    }
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("online", onResume);
+    window.addEventListener("offline", onOffline);
     void poll();
     return () => {
       stopped = true;
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("online", onResume);
+      window.removeEventListener("offline", onOffline);
       clearTimeout(timer);
     };
   }, [session, refresh]);
@@ -180,6 +217,7 @@ export function useOperations() {
       const body = await response.json();
       if (!response.ok) throw new Error(body.detail || "Sign-in failed.");
       window.sessionStorage.setItem("equipment-session", JSON.stringify(body));
+      sessionRequests.current = new AbortController();
       setSession(body);
     } catch (exception) {
       setError(
@@ -191,6 +229,7 @@ export function useOperations() {
   }
 
   async function action(path: string, options: RequestInit = {}) {
+    const { signal } = sessionRequests.current;
     setBusy(true);
     setNotice("");
     setError("");
@@ -199,20 +238,18 @@ export function useOperations() {
         method: "POST",
         ...options,
       });
+      if (signal.aborted) return false;
       setNotice(body.message);
-      try {
-        await refresh();
-      } catch {
-        setConnected(false);
-      }
+      await refresh();
       return true;
     } catch (exception) {
+      if (signal.aborted) return false;
       setError(
         exception instanceof Error ? exception.message : "The action failed.",
       );
       return false;
     } finally {
-      setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   }
 
@@ -221,7 +258,8 @@ export function useOperations() {
     auth,
     ready,
     fleet,
-    connected,
+    connected: !!fleet && !refreshFailed,
+    refreshFailed,
     error,
     busy,
     notice,

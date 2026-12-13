@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import {
   dateTime,
@@ -25,6 +25,8 @@ export function AlarmsView({
   const [filter, setFilter] = useState("active");
   const [machine, setMachine] = useState("");
   const [search, setSearch] = useState("");
+  const names = new Map(fleet.machines.map((asset) => [asset.id, asset.name]));
+  const query = search.trim().toLowerCase();
   const visible = fleet.alarms.filter(
     (alarm) =>
       (filter === "all" ||
@@ -32,15 +34,14 @@ export function AlarmsView({
           ? alarm.status === "ACTIVE" || alarm.status === "ACKNOWLEDGED"
           : alarm.status === "CLEARED")) &&
       (!machine || machine === alarm.machine_id) &&
-      `${alarm.machine_id} ${alarm.metric} ${alarm.message}`
+      `${names.get(alarm.machine_id) || ""} ${alarm.machine_id} ${alarm.metric} ${alarm.message}`
         .toLowerCase()
-        .includes(search.toLowerCase()),
+        .includes(query),
   );
   return (
     <>
       <div className="page-heading">
         <div>
-          <p className="eyebrow">Events and operator response</p>
           <h1>Alarms</h1>
           <p className="muted">
             Acknowledgement records a response. Valid readings confirm recovery.
@@ -92,10 +93,7 @@ export function AlarmsView({
             key={alarm.id}
             alarm={alarm}
             now={fleet.server_time}
-            label={
-              fleet.machines.find((asset) => asset.id === alarm.machine_id)
-                ?.name || alarm.machine_id
-            }
+            label={names.get(alarm.machine_id) || alarm.machine_id}
             request={request}
             acknowledge={acknowledge}
             busy={busy}
@@ -115,8 +113,7 @@ export function AlarmsView({
         </div>
       )}
       <p className="demo-caption">
-        Showing up to the latest 500 events. All saved events remain in the
-        database and backups.
+        Includes all open alarms and the 500 most recent events.
       </p>
     </>
   );
@@ -154,21 +151,23 @@ function AlarmRow({
   const [expanded, setExpanded] = useState(false);
   const [events, setEvents] = useState<Transition[]>([]);
   const [error, setError] = useState("");
-  async function toggle() {
-    setExpanded(!expanded);
-    if (!expanded) {
-      try {
-        setEvents(
-          await request<Transition[]>(`/api/alarms/${alarm.id}/history`),
-        );
+  useEffect(() => {
+    if (!expanded) return;
+    const abort = new AbortController();
+    void request<Transition[]>(`/api/alarms/${alarm.id}/history`, {
+      signal: abort.signal,
+    })
+      .then((history) => {
+        if (abort.signal.aborted) return;
+        setEvents(history);
         setError("");
-      } catch {
-        setError(
-          "Event details could not be loaded. Close and reopen to retry.",
-        );
-      }
-    }
-  }
+      })
+      .catch(() => {
+        if (!abort.signal.aborted)
+          setError("Could not load event details. Close and reopen to retry.");
+      });
+    return () => abort.abort();
+  }, [expanded, alarm.id, alarm.status, alarm.severity, request]);
   return (
     <article
       className={`alarm-row ${alarm.status === "CLEARED" ? "alarm-cleared" : ""}`}
@@ -221,7 +220,7 @@ function AlarmRow({
             className="icon-button"
             aria-label={`Event history for ${label} ${alarm.metric}`}
             aria-expanded={expanded}
-            onClick={() => void toggle()}
+            onClick={() => setExpanded(!expanded)}
           >
             <ChevronDown size={18} />
           </button>

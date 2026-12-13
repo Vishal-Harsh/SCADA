@@ -9,7 +9,6 @@ import type {
   Session,
 } from "@/lib/operations-types";
 import { Modal } from "./machine-detail";
-import { MachineEditor } from "./machine-editor";
 
 type Action = (path: string, options?: RequestInit) => Promise<boolean>;
 type Status = {
@@ -30,6 +29,7 @@ export function SettingsView({
   busy,
   error,
   setError,
+  setEditor,
 }: {
   fleet: Fleet;
   session: Session;
@@ -38,20 +38,35 @@ export function SettingsView({
   busy: boolean;
   error: string;
   setError: (error: string) => void;
+  setEditor: (machine: Machine | "new") => void;
 }) {
   const [status, setStatus] = useState<Status | null>(null);
-  const [editor, setEditor] = useState<Machine | "new" | null>(null);
+  const [statusUnavailable, setStatusUnavailable] = useState(false);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [downloading, setDownloading] = useState(false);
   useEffect(() => {
-    let stopped = false;
-    void request<Status>("/api/admin/status")
-      .then((value) => {
-        if (!stopped) setStatus(value);
-      })
-      .catch(() => {});
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function refreshStatus() {
+      try {
+        const value = await request<Status>("/api/admin/status", {
+          signal: abort.signal,
+          cache: "no-store",
+        });
+        if (abort.signal.aborted) return;
+        setStatus(value);
+        setStatusUnavailable(false);
+      } catch {
+        if (abort.signal.aborted) return;
+        setStatus(null);
+        setStatusUnavailable(true);
+      }
+      timer = setTimeout(refreshStatus, 30000);
+    }
+    void refreshStatus();
     return () => {
-      stopped = true;
+      abort.abort();
+      clearTimeout(timer);
     };
   }, [request]);
   const post = (body: unknown): RequestInit => ({
@@ -90,15 +105,11 @@ export function SettingsView({
     <>
       <div className="page-heading">
         <div>
-          <p className="eyebrow">Administrator workspace</p>
           <h1>Settings</h1>
-          <p className="muted">
-            Manage equipment, recovery and simulation away from the daily fleet
-            view.
-          </p>
         </div>
         <button
           className="button button-primary"
+          disabled={busy}
           onClick={() => {
             setError("");
             setEditor("new");
@@ -149,39 +160,44 @@ export function SettingsView({
         <div className="panel-heading">
           <h2>Service status</h2>
         </div>
-        <div className="settings-stats">
-          <div>
-            <span>Storage</span>
-            <strong>{status?.database || "Loading…"}</strong>
+        {statusUnavailable ? (
+          <p className="inline-warning" role="alert">
+            Could not load service status. Retrying in 30 seconds.
+          </p>
+        ) : (
+          <div className="settings-stats">
+            <div>
+              <span>Storage</span>
+              <strong>{status?.database || "Loading…"}</strong>
+            </div>
+            <div>
+              <span>Ingestion service</span>
+              <strong>{status?.worker || "Loading…"}</strong>
+            </div>
+            <div>
+              <span>Sign-in</span>
+              <strong>
+                {status?.authentication === "local"
+                  ? "Local demo accounts"
+                  : status?.authentication || "Loading…"}
+              </strong>
+            </div>
+            <div>
+              <span>Notifications</span>
+              <strong>
+                {status
+                  ? status.webhook_configured
+                    ? "Webhook configured"
+                    : "No destination configured"
+                  : "Loading…"}
+              </strong>
+            </div>
           </div>
-          <div>
-            <span>Ingestion service</span>
-            <strong>{status?.worker || "Loading…"}</strong>
-          </div>
-          <div>
-            <span>Sign-in</span>
-            <strong>
-              {status?.authentication === "local"
-                ? "Local demo accounts"
-                : status?.authentication || "Loading…"}
-            </strong>
-          </div>
-          <div>
-            <span>Notifications</span>
-            <strong>
-              {status
-                ? status.webhook_configured
-                  ? "Webhook configured"
-                  : "No destination configured"
-                : "Loading…"}
-            </strong>
-          </div>
-        </div>
+        )}
         {status && !status.webhook_configured && (
           <p className="settings-note">
-            Alarms remain available in the app. External notifications require a
-            configured destination; {status.notification_queue} events are
-            queued.
+            Alarms are available in the app. Configure a destination for
+            external notifications. {status.notification_queue} events queued.
           </p>
         )}
       </section>
@@ -302,18 +318,6 @@ export function SettingsView({
             to test recovery. Pause readings to test detection of missing data.
           </p>
         </section>
-      )}
-      {editor && (
-        <MachineEditor
-          machine={editor === "new" ? null : editor}
-          presets={fleet.profiles}
-          allowDemo={status?.mode === "simulation"}
-          error={error}
-          close={() => setEditor(null)}
-          action={action}
-          request={request}
-          busy={busy}
-        />
       )}
       {restoreFile && (
         <Modal

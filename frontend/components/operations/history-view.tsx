@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CartesianGrid,
   Line,
@@ -13,6 +13,8 @@ import {
 import {
   dateTime,
   formatReading,
+  historyChartData,
+  primaryMetric,
   machineMonitoring,
   type ApiRequest,
   type Fleet,
@@ -36,52 +38,48 @@ export function HistoryView({
   const [metricChoice, setMetricChoice] = useState("");
   const metric = profile.metrics.includes(metricChoice)
     ? metricChoice
-    : profile.metrics[0];
+    : primaryMetric(machine, profile);
   const [revision, setRevision] = useState(0);
-  const [hours, setHours] = useState(24);
-  const [points, setPoints] = useState<HistoryPoint[]>([]);
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [hours, setHours] = useState(1);
   const definition = definitions[metric];
+  const url = `/api/machines/${encodeURIComponent(machine.id)}/history?metric=${encodeURIComponent(metric)}&hours=${hours}`;
+  const key = `${url}:${revision}:${machine.monitoring_revision || 0}`;
+  const [result, setResult] = useState<{
+    key: string;
+    points: HistoryPoint[];
+    error?: string;
+  } | null>(null);
   useEffect(() => {
-    let stopped = false;
     const abort = new AbortController();
-    const timer = window.setTimeout(async () => {
-      setLoading(true);
-      setError("");
-      try {
-        const data = await request<HistoryPoint[]>(
-          `/api/machines/${encodeURIComponent(machine.id)}/history?metric=${encodeURIComponent(metric)}&hours=${hours}`,
-          { signal: abort.signal },
-        );
-        if (!stopped) setPoints(data);
-      } catch {
-        if (!stopped)
-          setError("Readings could not be loaded. Change the range to retry.");
-      } finally {
-        if (!stopped) setLoading(false);
-      }
-    }, 0);
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-      abort.abort();
-    };
-  }, [machine.id, metric, hours, request, revision]);
-  const chartData = points.map((point) => ({
-    time: new Date(point.measured_at).getTime(),
-    value: point.value,
-  }));
+    void request<HistoryPoint[]>(url, { signal: abort.signal })
+      .then((points) => {
+        if (!abort.signal.aborted) setResult({ key, points });
+      })
+      .catch(() => {
+        if (!abort.signal.aborted)
+          setResult({
+            key,
+            points: [],
+            error: "Could not load readings. Select Refresh readings to retry.",
+          });
+      });
+    return () => abort.abort();
+  }, [key, url, request]);
+  // Never draw the previous sensor's samples under a newly selected unit.
+  const loading = result?.key !== key;
+  const error = result?.error;
+  const points = result?.points ?? [];
+  const chartData = useMemo(
+    () => historyChartData(result?.points ?? [], profile.stale_after_seconds),
+    [result, profile.stale_after_seconds],
+  );
+  const hasGaps = chartData.length > points.length;
   const rules = profile.rules.filter((rule) => rule.metric === metric);
   return (
     <>
       <div className="page-heading">
         <div>
-          <p className="eyebrow">Measurements over time</p>
           <h1>Reading history</h1>
-          <p className="muted">
-            Inspect one measurement with its units and configured alarm limits.
-          </p>
         </div>
         <button
           className="button"
@@ -174,21 +172,34 @@ export function HistoryView({
                     type="number"
                     domain={["dataMin", "dataMax"]}
                     tickFormatter={(value) =>
-                      new Date(value).toLocaleTimeString([], {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })
+                      hours > 24
+                        ? new Date(value).toLocaleDateString(undefined, {
+                            day: "numeric",
+                            month: "short",
+                          })
+                        : new Date(value).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })
                     }
                     tickLine={false}
                     axisLine={false}
-                    fontSize={12}
+                    fontSize={16}
+                    tick={{
+                      fill: "var(--ops-muted)",
+                      fontFamily: "var(--font-bebas)",
+                    }}
                     minTickGap={40}
                   />
                   <YAxis
                     domain={["auto", "auto"]}
                     tickLine={false}
                     axisLine={false}
-                    fontSize={12}
+                    fontSize={16}
+                    tick={{
+                      fill: "var(--ops-muted)",
+                      fontFamily: "var(--font-bebas)",
+                    }}
                   />
                   <Tooltip
                     labelFormatter={(value) =>
@@ -202,7 +213,7 @@ export function HistoryView({
                       background: "var(--ops-panel)",
                       color: "var(--ops-ink)",
                       border: "1px solid var(--ops-border)",
-                      borderRadius: 10,
+                      borderRadius: 2,
                     }}
                   />
                   {rules
@@ -218,7 +229,8 @@ export function HistoryView({
                         label={{
                           value: `${rule.severity.toLowerCase()} ${rule.threshold}`,
                           position: "insideTopRight",
-                          fontSize: 11,
+                          fontSize: 15,
+                          fontFamily: "var(--font-bebas)",
                         }}
                       />
                     ))}
@@ -237,9 +249,28 @@ export function HistoryView({
                   <Line
                     type="linear"
                     dataKey="value"
-                    stroke="var(--ops-green)"
-                    strokeWidth={2}
-                    dot={false}
+                    stroke="var(--ops-blue)"
+                    strokeWidth={points.length > 300 ? 1.35 : 2}
+                    connectNulls={false}
+                    dot={
+                      hasGaps || points.length === 1
+                        ? ({ index, cx, cy }) => {
+                            const isolated =
+                              chartData[index]?.value != null &&
+                              chartData[index - 1]?.value == null &&
+                              chartData[index + 1]?.value == null;
+                            return isolated ? (
+                              <circle
+                                key={index}
+                                cx={cx}
+                                cy={cy}
+                                r={3}
+                                fill="var(--ops-blue)"
+                              />
+                            ) : null;
+                          }
+                        : false
+                    }
                     isAnimationActive={false}
                   />
                   {fleet.alarms
@@ -269,8 +300,11 @@ export function HistoryView({
                 {dateTime(points[0].measured_at)} —{" "}
                 {dateTime(points[points.length - 1].measured_at)}
               </span>
+              {hasGaps && <span>Gaps show when readings were overdue.</span>}
               <span>
-                {points.length.toLocaleString()} readings · maximum latest 2,000
+                {points.length === 2000
+                  ? "Latest 2,000 readings"
+                  : `${points.length.toLocaleString()} ${points.length === 1 ? "reading" : "readings"}`}
               </span>
             </div>
             <details className="data-table-disclosure">
