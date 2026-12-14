@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useOperations } from "@/lib/use-operations";
+import { ADMIN_REQUIRED } from "@/lib/provider-session";
 import { dateTime, type Machine, type Session } from "@/lib/operations-types";
 import { FleetView } from "./fleet-view";
 import { AlarmsView } from "./alarms-view";
@@ -82,9 +83,14 @@ export default function OperationsDashboard() {
           ) : operations.auth.mode === "oidc" ? (
             <button
               className="button button-primary"
+              disabled={busy}
               onClick={() => void operations.signInWithProvider()}
             >
-              Continue with organisation sign-in
+              {busy
+                ? "Opening sign-in…"
+                : error === ADMIN_REQUIRED
+                  ? "Use a different account"
+                  : "Continue with organisation sign-in"}
             </button>
           ) : (
             <form

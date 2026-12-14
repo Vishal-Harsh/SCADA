@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { UserManager } from "oidc-client-ts";
 import type { AuthConfiguration, Fleet, Session } from "./operations-types";
+import { sessionError, startProviderSignIn } from "./provider-session";
 
 export const API_URL = (
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000"
@@ -43,6 +44,7 @@ export function useOperations() {
         if (configuration.mode === "oidc") {
           const { UserManager, WebStorageStateStore } =
             await import("oidc-client-ts");
+          if (cancelled) return;
           const client = new UserManager({
             authority: configuration.authority,
             client_id: configuration.client_id,
@@ -63,7 +65,8 @@ export function useOperations() {
             ? await client.signinRedirectCallback()
             : await client.getUser();
           if (hasCallback) window.history.replaceState({}, "", "/");
-          if (user && !user.expired) token = user.access_token;
+          if (user?.expired) await client.removeUser();
+          else if (user) token = user.access_token;
         } else {
           const saved = window.sessionStorage.getItem("equipment-session");
           if (saved) token = (JSON.parse(saved) as Session).access_token;
@@ -77,9 +80,16 @@ export function useOperations() {
           if (me.ok) {
             setSession({ ...(await me.json()), access_token: token });
           } else {
+            const message = await sessionError(
+              me.status,
+              "/api/auth/me",
+              manager.current,
+            );
+            if (cancelled) return;
+            if (!message)
+              throw new Error("Could not verify your sign-in. Please retry.");
             window.sessionStorage.removeItem("equipment-session");
-            if (me.status === 403)
-              setError("Administrator access is required.");
+            setError(message);
           }
         }
       } catch (exception) {
@@ -133,14 +143,12 @@ export function useOperations() {
         signal,
       });
       signal.throwIfAborted();
-      if (
-        response.status === 401 ||
-        (response.status === 403 && path === "/api/fleet")
-      ) {
-        const message =
-          response.status === 401
-            ? "Your session expired. Please sign in again."
-            : "Administrator access is required.";
+      const message = await sessionError(
+        response.status,
+        path,
+        manager.current,
+      );
+      if (message) {
         endSession(message);
         throw new Error(message);
       }
@@ -270,10 +278,14 @@ export function useOperations() {
     action,
     setError,
     signInWithProvider: async () => {
+      setBusy(true);
       try {
-        await manager.current?.signinRedirect();
+        if (!manager.current) throw new Error("Sign-in is unavailable.");
+        await startProviderSignIn(manager.current);
       } catch {
         setError("Could not open your sign-in provider.");
+      } finally {
+        setBusy(false);
       }
     },
   };
